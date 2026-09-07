@@ -15,7 +15,7 @@
 
 ## Repository
 
-- [ ] Создать Git repository
+- [x] Создать Git repository
 - [ ] Создать .gitignore
 - [ ] Создать README.md
 - [ ] Добавить AGENTS.md
@@ -41,15 +41,15 @@
 
 # PHASE 1 — Базовая архитектура
 
-- [ ] Создать src/common
-- [ ] Создать src/network
-- [ ] Создать src/raft
-- [ ] Создать src/storage
-- [ ] Создать src/server
-- [ ] Создать src/client
-- [ ] Создать tests/unit
-- [ ] Создать tests/integration
-- [ ] Создать tests/cluster
+- [x] Создать src/common
+- [x] Создать src/network
+- [x] Создать src/raft
+- [x] Создать src/storage
+- [x] Создать src/server
+- [x] Создать src/client
+- [x] Создать tests/unit
+- [x] Создать tests/integration
+- [x] Создать tests/cluster
 
 ## Interfaces
 
@@ -637,4 +637,3 @@ Cluster recovers
 - обновить CURRENT_STATE.md;
 - проверить TODO.md;
 - при необходимости обновить DECISIONS.md.
-
