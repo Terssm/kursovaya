@@ -16,26 +16,26 @@
 ## Repository
 
 - [x] Создать Git repository
-- [ ] Создать .gitignore
+- [x] Создать .gitignore
 - [ ] Создать README.md
-- [ ] Добавить AGENTS.md
-- [ ] Добавить CURRENT_STATE.md
-- [ ] Добавить DECISIONS.md
-- [ ] Добавить TODO.md
+- [x] Добавить AGENTS.md
+- [x] Добавить CURRENT_STATE.md
+- [x] Добавить DECISIONS.md
+- [x] Добавить TODO.md
 
 ## Build
 
-- [ ] Создать CMakeLists.txt
-- [ ] Настроить C++20
-- [ ] Создать Debug configuration
+- [x] Создать CMakeLists.txt
+- [x] Настроить C++20
+- [x] Создать Debug configuration
 - [ ] Создать Release configuration
 - [ ] Проверить сборку на чистой машине
 
 ## Tests
 
-- [ ] Подключить GoogleTest
-- [ ] Создать первый unit test
-- [ ] Настроить test target
+- [x] Подключить GoogleTest
+- [x] Создать первый unit test
+- [x] Настроить test target
 
 ---
 
@@ -53,14 +53,14 @@
 
 ## Interfaces
 
-- [ ] Определить Node ID
-- [ ] Определить Term
-- [ ] Определить Log Index
-- [ ] Определить Command
-- [ ] Определить Raft RPC structures
-- [ ] Определить Storage interface
+- [x] Определить Node ID
+- [x] Определить Term
+- [x] Определить Log Index
+- [x] Определить Command
+- [x] Определить Raft RPC structures
+- [x] Определить Storage interface
 - [ ] Определить StateMachine interface
-- [ ] Определить Transport interface
+- [x] Определить Transport interface
 
 ---
 
@@ -84,63 +84,65 @@
 - [ ] Invalid message
 - [ ] Reconnect
 
+Следующая рабочая задача проекта: выбрать сетевой transport и зафиксировать
+решение в `DECISIONS.md`, затем реализовать локально проверенный обмен
+`RequestVote` и heartbeat через этот transport.
+
 ---
 
 # PHASE 3 — Raft: базовые состояния
 
-- [ ] Реализовать Follower
-- [ ] Реализовать Candidate
-- [ ] Реализовать Leader
-- [ ] Реализовать currentTerm
-- [ ] Реализовать votedFor
-- [ ] Реализовать election timer
-- [ ] Реализовать term transitions
+- [x] Реализовать Follower/Candidate/Leader как локальные роли
+- [x] Реализовать currentTerm в RaftNode
+- [x] Реализовать votedFor в RaftNode без persistence
+- [x] Реализовать election timer через тестируемый ручной `tick()`
+- [x] Реализовать базовые term transitions
 
 ## Tests
 
-- [ ] Follower → Candidate
-- [ ] Candidate → Leader
-- [ ] Candidate → Follower
-- [ ] Higher term causes step-down
-- [ ] Duplicate/outdated term handling
+- [x] Follower → Candidate
+- [x] Candidate → Leader
+- [x] Candidate → Follower
+- [x] Higher term causes step-down
+- [x] Duplicate/outdated term handling
 
 ---
 
 # PHASE 4 — Raft Leader Election
 
-- [ ] Реализовать RequestVote request
-- [ ] Реализовать RequestVote response
-- [ ] Реализовать vote counting
-- [ ] Реализовать majority
-- [ ] Реализовать randomized election timeout
-- [ ] Реализовать election restart
-- [ ] Реализовать leader announcement
+- [x] Реализовать RequestVote request
+- [x] Реализовать RequestVote response
+- [x] Реализовать vote counting
+- [x] Реализовать majority
+- [x] Реализовать randomized election timeout
+- [x] Реализовать election restart
+- [x] Реализовать локальную обработку leader announcement
 
 ## Tests
 
-- [ ] Single election
-- [ ] Election with 5 nodes
-- [ ] No split brain under normal conditions
-- [ ] Leader re-election
-- [ ] Leader failure
-- [ ] Multiple election rounds
+- [x] Single election
+- [x] Election with 5 nodes
+- [x] No split brain under normal conditions
+- [x] Leader re-election (локальный сценарий нового term)
+- [x] Leader failure (локально смоделирован через повышение term)
+- [x] Multiple election rounds
 
 ---
 
 # PHASE 5 — Heartbeat
 
-- [ ] Реализовать AppendEntries без entries
-- [ ] Реализовать heartbeat timer
-- [ ] Реализовать follower heartbeat handling
-- [ ] Reset election timeout after valid heartbeat
-- [ ] Handle stale leader term
+- [x] Реализовать AppendEntries без entries
+- [x] Реализовать heartbeat timer через тестируемый ручной `tick_heartbeat()`
+- [x] Реализовать follower heartbeat handling
+- [x] Reset election timeout after valid heartbeat
+- [x] Handle stale leader term
 
 ## Tests
 
-- [ ] Leader maintains leadership
-- [ ] Follower resets election timer
-- [ ] Stale leader rejected
-- [ ] Heartbeat after term change
+- [x] Leader maintains leadership
+- [x] Follower resets election timer
+- [x] Stale leader rejected
+- [x] Heartbeat after term change
 
 ---
 

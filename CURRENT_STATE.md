@@ -1,22 +1,32 @@
 # CURRENT_STATE.md
 
-Последнее обновление: 2026-09-07
+Последнее обновление: 2026-11-16
 
 ---
 
 # 1. Статус проекта
 
-Статус: Создан каркас проекта
+Статус: Локальный исполняемый слой Leader Election и Heartbeat реализован
 
 Текущий этап:
 
-- проектирование архитектуры;
-- подготовка структуры C++ проекта;
-- подготовка инфраструктуры разработки.
+- базовая инфраструктура сборки и тестирования завершена;
+- определены базовые типы Raft RPC и интерфейсы модулей;
+- реализованы локальный каркас `RaftNode` и `InMemoryStorage`;
+- базовый Leader Election через локальный обмен `RequestVote` реализован;
+- добавлен тестируемый election timer с ручным `tick()` и запуском нового раунда;
+- добавлена локальная обработка leader announcement и переход follower при
+  объявлении лидера в актуальном term;
+- проверены отсутствие двух победителей в одном term и локальный сценарий
+  перевыбора после отказа старого лидера;
+- реализован локальный heartbeat через `AppendEntries` без entries;
+- follower проверяет term, запоминает лидера и сбрасывает election timer;
+- сетевой transport и полноценный cluster harness еще не реализованы.
 
 Основная цель ближайшего этапа:
 
-Создать минимальный CMake-проект и определить архитектурные границы компонентов до начала реализации Raft.
+Подключить heartbeat к transport, затем перейти к Raft log без применения
+команд к KV state machine до отдельного этапа Commit.
 
 ---
 
@@ -124,33 +134,33 @@ Monitoring / HTTP API
 ## Infrastructure
 
 - [x] Git repository
-- [ ] CMake (создан пустой файл-заготовка)
-- [ ] C++20
-- [ ] GoogleTest
+- [x] CMake
+- [x] C++20
+- [x] GoogleTest
 - [ ] Docker Compose
 - [ ] CI
 
 ## Raft
 
-- [ ] Node abstraction
+- [x] Node abstraction (начальный интерфейс)
+- [x] Базовые типы RPC и LogEntry
+- [x] Начальные локальные переходы RaftNode
 - [ ] Persistent term
-- [ ] votedFor
+- [~] votedFor (только volatile-поле RaftNode)
 - [ ] Log
-- [ ] Follower
-- [ ] Candidate
-- [ ] Leader
-- [ ] RequestVote
-- [ ] AppendEntries
-- [ ] Election timeout
-- [ ] Heartbeat
+- [x] Follower/Candidate/Leader (роль и локальные переходы)
+- [x] RequestVote обработка и отправка на уровне локальных вызовов
+- [x] AppendEntries без entries (локальный heartbeat)
+- [x] Election timeout (тестируемый ручной `tick()`)
+- [x] Heartbeat (локальный `tick_heartbeat()`)
 - [ ] Commit index
 - [ ] Apply entries
-- [ ] Leader failover
+- [x] Leader failover (локальный сценарий нового term)
 
 ## Storage
 
-- [ ] KV interface
-- [ ] In-memory storage
+- [x] KV interface
+- [x] In-memory storage (самостоятельный компонент)
 - [ ] Persistence
 - [ ] PUT
 - [ ] GET
@@ -204,11 +214,23 @@ Monitoring / HTTP API
 
 # 7. Сейчас работаем над
 
-Созданием первоначальной структуры repository.
+Завершён локальный этап Leader Election и Heartbeat. Межузловой transport пока
+не выбран и не подключён, поэтому RPC проверяются прямыми вызовами методов.
 
 Следующая непосредственная задача:
 
-Создать CMake-проект и базовую структуру модулей без реализации сложной логики.
+Выбрать и зафиксировать сетевой transport, затем подключить к нему RequestVote
+и heartbeat. После этого перейти к Raft log и `AppendEntries` с entries.
+
+Результат текущей сессии:
+
+- CMake Debug-конфигурация собирается;
+- target `raft_core` собирается;
+- target `raft_unit_tests` собирается;
+- CTest обнаруживает и успешно запускает 27 unit- и cluster-тестов;
+- target `raft_cluster_tests` собирается;
+- CTest обнаруживает и успешно запускает 27 unit- и cluster-тестов;
+- подробное обоснование стека находится в `docs/technology_stack.txt`.
 
 ---
 
@@ -248,13 +270,6 @@ Monitoring / HTTP API
 
 # 10. Ближайшие цели
 
-1. Создать структуру проекта.
-2. Настроить CMake.
-3. Настроить тесты.
-4. Выбрать networking stack.
-5. Спроектировать Node/Raft interfaces.
-6. Реализовать минимальный Raft election.
-7. Добавить heartbeat.
-8. Добавить log replication.
-9. Добавить KV state machine.
-10. Добавить отказоустойчивые cluster tests.
+1. Выбрать и зафиксировать transport для межузловых RPC.
+2. Подключить heartbeat и RequestVote к transport.
+3. После этого перейти к Raft log и AppendEntries с entries.
