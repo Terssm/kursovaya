@@ -1,275 +1,152 @@
 # CURRENT_STATE.md
 
-Последнее обновление: 2026-11-16
+Последнее обновление: 2026-11-23
 
 ---
 
 # 1. Статус проекта
 
-Статус: Локальный исполняемый слой Leader Election и Heartbeat реализован
+Статус: учебное Raft KV-хранилище с внешним HTTP API, dashboard backend/frontend
+и runtime отдельных узлов реализовано и покрыто тестами; production-grade
+deployment пока не реализован.
 
-Текущий этап:
+## Реализовано
 
-- базовая инфраструктура сборки и тестирования завершена;
-- определены базовые типы Raft RPC и интерфейсы модулей;
-- реализованы локальный каркас `RaftNode` и `InMemoryStorage`;
-- базовый Leader Election через локальный обмен `RequestVote` реализован;
-- добавлен тестируемый election timer с ручным `tick()` и запуском нового раунда;
-- добавлена локальная обработка leader announcement и переход follower при
-  объявлении лидера в актуальном term;
-- проверены отсутствие двух победителей в одном term и локальный сценарий
-  перевыбора после отказа старого лидера;
-- реализован локальный heartbeat через `AppendEntries` без entries;
-- follower проверяет term, запоминает лидера и сбрасывает election timer;
-- сетевой transport и полноценный cluster harness еще не реализованы.
+- C++20, CMake, GoogleTest и CTest.
+- Состояния `Follower`, `Candidate`, `Leader`, term transitions и election timer.
+- `RequestVote`, подсчёт majority и автоматический deterministic scheduler через
+  `RaftCluster::tick()`.
+- POSIX TCP transport с timeout, connection handling и бинарным framing.
+- Heartbeat и `AppendEntries` с entries через TCP.
+- In-memory Raft log, `prev_log_index`, `prev_log_term`, conflict resolution.
+- `commitIndex`, `nextIndex`, `matchIndex`, majority commit и `lastApplied`.
+- `StateMachine` и `KeyValueStateMachine` для `Put`, `Delete`, `CompareAndSet`.
+- Синхронный `KvService` для leader-only `PUT`, `GET`, `DELETE`, CAS и transactions.
+- ReadIndex-подобный linearizable `GET`: leader подтверждает актуальность через
+  majority heartbeat.
+- CAS как отдельная committed Raft command.
+- Оптимистические multi-key transactions с atomic commit и conflict detection.
+- In-process `Client` с node list, leader hint, bounded retry, timeout и backoff.
+- Бинарный `RaftPersistence`: term, votedFor, commitIndex и log; atomic temporary
+  file save, load, corrupted-data validation и replay committed entries.
+- Исполняемый `raft_node`: CLI с `node_id`, bind endpoint, peer endpoints и
+  persistence path; scheduler election/heartbeat/replication; graceful shutdown
+  по `SIGINT`/`SIGTERM`.
+- Скрипт `scripts/run_three_nodes.sh` запускает три отдельных процесса на
+  loopback-портах `5001-5003`, ждёт election и печатает переходы ролей.
+- Скрипт `scripts/run_five_nodes_failure_demo.sh` запускает пять процессов,
+  проверяет leader failure, потерю quorum и восстановление процессов.
+- Скрипт `scripts/run_five_nodes_catchup_demo.sh` останавливает follower до
+  новых записей, затем проверяет rejoin и catch-up log/commit/apply после
+  перезапуска.
+- TCP transport теперь закрывает временные sockets через RAII и безопасно
+  откатывает состояние при ошибке `start()`.
+- Persistence отклоняет snapshots с непоследовательными log indexes,
+  недопустимым `commitIndex` и log term выше `currentTerm`.
+- Transaction `READ` сохраняет первое прочитанное значение для последующей
+  optimistic conflict detection.
+- Опциональный внешний `HttpServer`: `/health`, `/status`, `GET/PUT/DELETE
+  /kv/<key>` и `POST /kv/<key>/cas`; runtime включает его через
+  `--http-bind host:port`.
+- HTTP server обслуживает client connections в отдельных потоках и поддерживает
+  потоковые SSE-ответы без блокировки обычных endpoints.
+- Внешний `HttpClient` умеет HTTP PUT/GET/DELETE/CAS, список узлов, leader hint,
+  ограниченные retry и backoff.
+- Stateless HTTP transaction commit принимает полный read-set/write-set через
+  `POST /transactions/commit`.
+- `dashboard_backend` агрегирует `/status` узлов и отдаёт `/api/cluster` с
+  leader ID, node health и полными node status payloads.
+- `dashboard_backend` отдаёт `/api/metrics` с request/error counters и latency,
+  а `/api/events` передаёт SSE snapshot events с cluster state и metrics.
+- React + TypeScript dashboard использует `EventSource`, показывает cluster
+  state, node telemetry, replication progress и metrics; при разрыве SSE
+  браузер выполняет автоматическое переподключение.
+- Добавлены multi-stage `Dockerfile` для C++ runtime и `dashboard/Dockerfile`
+  для React frontend.
+- Добавлен `docker-compose.yml` для пяти Raft-узлов, dashboard backend и
+  frontend; snapshots хранятся в отдельных Docker volumes.
+- Raft transport и dashboard backend умеют разрешать DNS-имена Compose-сервисов.
 
-Основная цель ближайшего этапа:
+## Тесты
 
-Подключить heartbeat к transport, затем перейти к Raft log без применения
-команд к KV state machine до отдельного этапа Commit.
+- CTest обнаруживает и успешно запускает 78 unit- и cluster-тестов.
+- Проверены election, heartbeat, log replication, commit, KV apply, CAS,
+  transactions, client discovery/retry и persistence/restart.
+- Runtime smoke-тест запускает отдельный процесс на loopback, проверяет bind и
+  создание snapshot при остановке.
+- Процессный 3-node smoke-тест проверяет реальный TCP election: в проверенном
+  запуске узел 3 стал лидером в term 2.
+- Процессный 5-node сценарий проверяет замену остановленного лидера, отсутствие
+  нового завершённого election без quorum и обнаружение лидера после recovery.
+- Процессный catch-up сценарий проверяет восстановление отставшего узла до
+  `log=3`, `commit=3`, `applied=3` после его rejoin.
+- 3-node HTTP smoke-тест проверяет health, status, leader-only PUT, GET и DELETE
+  через реальные TCP HTTP-запросы, CAS, rejection записи на follower и HTTP
+  leader failover с сохранением значения.
+- HTTP client unit-тесты проверяют retry после недоступного узла, leader hint и
+  non-retryable CAS conflict.
+- HTTP transaction smoke-тест проверяет stateless commit и последующее чтение
+  через KV API.
+- Финальный аудит после stateless transaction changes: 78 CTest-тестов и все
+  3/5-node runtime smoke-сценарии проходят.
+- Dashboard backend smoke-тест проверяет запуск отдельного процесса backend и
+  агрегацию состояния трёх runtime-узлов.
+- Dashboard smoke-тест проверяет `/api/metrics` и получение SSE `snapshot`
+  event через `/api/events`.
+- `git diff --check` проходит.
 
----
+## Ограничения
 
-# 2. Тема курсовой
-
-Разработка отказоустойчивого распределенного Key-Value хранилища с поддержкой транзакций и линейной консистентностью на основе Raft.
-
----
-
-# 3. Обязательные возможности
-
-Проект должен реализовать:
-
-- кластер минимум из 5 узлов;
-- Raft consensus;
-- leader election;
-- log replication;
-- отказоустойчивость;
-- линейную консистентность;
-- CAS;
-- транзакции с несколькими ключами;
-- клиентскую библиотеку;
-- балансировку запросов;
-- retry;
-- dashboard;
-- визуализацию состояния кластера.
-
----
-
-# 4. Предварительный стек
-
-Язык:
-C++20
-
-Система сборки:
-CMake
-
-Тестирование:
-GoogleTest
-
-Формат обмена:
-JSON
-
-Сетевой слой:
-Будет выбран и зафиксирован в DECISIONS.md.
-
-Dashboard:
-React + TypeScript
-
-Контейнеризация:
-Docker / Docker Compose
-
----
-
-# 5. Архитектура
-
-Предварительная архитектура:
-
-                    +----------------+
-                    |    Client      |
-                    |    Library     |
-                    +-------+--------+
-                            |
-                            v
-                    +---------------+
-                    | HTTP / RPC API|
-                    +-------+-------+
-                            |
-                            v
-                    +---------------+
-                    |   KV Server   |
-                    +-------+-------+
-                            |
-                            v
-                    +---------------+
-                    |     Raft      |
-                    +-------+-------+
-                            |
-                +-----------+-----------+
-                |           |           |
-                v           v           v
-             Log       CommitIndex   StateMachine
-                                      |
-                                      v
-                                  KV Storage
-
-
-Dashboard:
-
-Dashboard
-    |
-    v
-Monitoring / HTTP API
-    |
-    +---- Node 1
-    +---- Node 2
-    +---- Node 3
-    +---- Node 4
-    +---- Node 5
+- HTTP API, внешний `HttpClient` и transaction endpoints первого подэтапа
+  реализованы; полноценный HTTP leader redirect пока не добавлен.
+- Transaction operation list хранится на клиенте до commit и может быть повторно
+  отправлена новому лидеру; request-id deduplication пока отсутствует.
+- Cluster harness и process demos проверены на 3- и 5-узловых сценариях.
+- Catch-up проверен для последовательности committed `Put` entries; reconciliation
+  конфликтующих persisted suffixes и полноценный внешний client workflow ещё не
+  оформлены.
+- 5-node demo пока не проверяет клиентские `PUT`/`GET` через HTTP; 3-node HTTP
+  failover и CAS проверены отдельно.
+- Persistence является учебным snapshot, а не WAL: fsync policy и compaction
+  отсутствуют.
+- In-process `ClientOptions::timeout` ограничивает время между попытками, но не
+  может прервать уже выполняющийся синхронный `KvService`/TCP-вызов.
+- Concurrent client stress tests, network partition tests и performance tests
+  ещё не закрыты.
+- Dashboard backend и React + TypeScript frontend реализованы.
+- Frontend показывает cluster health, leader, term, commit index, node roles,
+  log replication progress, connection state и request/error metrics.
+- Frontend получает cluster state и metrics через SSE snapshot events каждые
+  2 секунды; SSE reconnect выполняется браузером автоматически.
+- Compose-конфигурация и `scripts/run_docker_compose_demo.sh` добавлены.
+- Полный Compose smoke-тест выполнен после переключения Docker CLI на context
+  `default`: образы собраны, пять узлов прошли healthcheck, dashboard backend и
+  frontend запустились, `/api/cluster` ответил успешно.
+- Пользовательские подписи dashboard переведены на русский язык; технические
+  поля Raft и API-идентификаторы сохранены без изменений.
 
 ---
 
-# 6. Текущий прогресс
+# 2. Следующая сессия
 
-## Infrastructure
-
-- [x] Git repository
-- [x] CMake
-- [x] C++20
-- [x] GoogleTest
-- [ ] Docker Compose
-- [ ] CI
-
-## Raft
-
-- [x] Node abstraction (начальный интерфейс)
-- [x] Базовые типы RPC и LogEntry
-- [x] Начальные локальные переходы RaftNode
-- [ ] Persistent term
-- [~] votedFor (только volatile-поле RaftNode)
-- [ ] Log
-- [x] Follower/Candidate/Leader (роль и локальные переходы)
-- [x] RequestVote обработка и отправка на уровне локальных вызовов
-- [x] AppendEntries без entries (локальный heartbeat)
-- [x] Election timeout (тестируемый ручной `tick()`)
-- [x] Heartbeat (локальный `tick_heartbeat()`)
-- [ ] Commit index
-- [ ] Apply entries
-- [x] Leader failover (локальный сценарий нового term)
-
-## Storage
-
-- [x] KV interface
-- [x] In-memory storage (самостоятельный компонент)
-- [ ] Persistence
-- [ ] PUT
-- [ ] GET
-- [ ] DELETE
-- [ ] CAS
-
-## Transactions
-
-- [ ] Transaction model
-- [ ] Multi-key read
-- [ ] Multi-key write
-- [ ] Commit
-- [ ] Abort
-- [ ] Conflict handling
-- [ ] Atomicity tests
-
-## Client
-
-- [ ] Client API
-- [ ] Node list
-- [ ] Leader discovery
-- [ ] Retry
-- [ ] Timeout
-- [ ] Load balancing
-- [ ] Error handling
-
-## Dashboard
-
-- [ ] Dashboard project
-- [ ] Cluster overview
-- [ ] Node roles
-- [ ] Terms
-- [ ] Commit indexes
-- [ ] Log indexes
-- [ ] Current leader
-- [ ] Live updates
-- [ ] Failure visualization
-
-## Documentation
-
-- [ ] Architecture
-- [ ] Raft explanation
-- [ ] Storage design
-- [ ] Transaction model
-- [ ] Client design
-- [ ] Dashboard
-- [ ] Testing
-- [ ] Performance evaluation
+1. Добавить network partition/delay и concurrent client tests.
+2. Оформить README, теоретическую и проектную части курсовой.
 
 ---
 
-# 7. Сейчас работаем над
+# 3. Архитектурные границы
 
-Завершён локальный этап Leader Election и Heartbeat. Межузловой transport пока
-не выбран и не подключён, поэтому RPC проверяются прямыми вызовами методов.
+```text
+Client / HTTP API
+        ↓
+KvService / Transaction
+        ↓
+RaftNode + Raft log + Commit
+        ↓
+StateMachine
+        ↓
+KV Storage
+```
 
-Следующая непосредственная задача:
-
-Выбрать и зафиксировать сетевой transport, затем подключить к нему RequestVote
-и heartbeat. После этого перейти к Raft log и `AppendEntries` с entries.
-
-Результат текущей сессии:
-
-- CMake Debug-конфигурация собирается;
-- target `raft_core` собирается;
-- target `raft_unit_tests` собирается;
-- CTest обнаруживает и успешно запускает 27 unit- и cluster-тестов;
-- target `raft_cluster_tests` собирается;
-- CTest обнаруживает и успешно запускает 27 unit- и cluster-тестов;
-- подробное обоснование стека находится в `docs/technology_stack.txt`.
-
----
-
-# 8. Известные решения
-
-Пока окончательно не определены:
-
-- сетевой фреймворк;
-- формат внутреннего RPC;
-- формат persistence;
-- структура Raft log;
-- модель транзакций;
-- стратегия linearizable reads;
-- стратегия leader discovery;
-- механизм dashboard updates.
-
-Все существенные решения должны быть зафиксированы в DECISIONS.md.
-
----
-
-# 9. Ограничения
-
-Проект учебный.
-
-Главный приоритет:
-
-1. корректность;
-2. понятность;
-3. тестируемость;
-4. демонстрируемость на защите;
-5. отказоустойчивость;
-6. производительность.
-
-Не усложнять архитектуру ради production-grade возможностей, которые не нужны для курсовой.
-
----
-
-# 10. Ближайшие цели
-
-1. Выбрать и зафиксировать transport для межузловых RPC.
-2. Подключить heartbeat и RequestVote к transport.
-3. После этого перейти к Raft log и AppendEntries с entries.
+Внутренний TCP transport используется для Raft RPC и не содержит бизнес-логики
+KV или dashboard.

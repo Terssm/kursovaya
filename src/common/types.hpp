@@ -11,12 +11,21 @@ using Term = std::uint64_t;
 using LogIndex = std::uint64_t;
 
 enum class NodeRole { Follower, Candidate, Leader };
-enum class CommandType { Put, Delete };
+enum class CommandType { Put, Delete, CompareAndSet, TransactionCommit };
+
+struct TransactionOperation {
+    CommandType type{CommandType::Put};
+    std::string key;
+    std::string value;
+    std::string expected_value;
+};
 
 struct Command {
     CommandType type{CommandType::Put};
     std::string key;
     std::string value;
+    std::string expected_value;
+    std::vector<TransactionOperation> transaction_operations;
 };
 
 struct LogEntry {

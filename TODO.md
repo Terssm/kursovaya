@@ -59,7 +59,7 @@
 - [x] Определить Command
 - [x] Определить Raft RPC structures
 - [x] Определить Storage interface
-- [ ] Определить StateMachine interface
+- [x] Определить StateMachine interface
 - [x] Определить Transport interface
 
 ---
@@ -68,25 +68,43 @@
 
 Перед реализацией:
 
-- [ ] Выбрать networking library
-- [ ] Зафиксировать решение в DECISIONS.md
-- [ ] Реализовать TCP/RPC transport
-- [ ] Реализовать message serialization
-- [ ] Добавить timeout
-- [ ] Добавить connection handling
-- [ ] Добавить network error handling
+- [x] Выбрать networking library
+- [x] Зафиксировать решение в DECISIONS.md
+- [x] Реализовать TCP/RPC transport (первый минимальный этап)
+- [x] Реализовать message serialization (RequestVote и heartbeat)
+- [x] Добавить timeout
+- [x] Добавить connection handling
+- [x] Добавить network error handling
 
 ## Tests
 
-- [ ] Node-to-node communication
-- [ ] Connection failure
-- [ ] Timeout
+- [x] Node-to-node communication
+- [x] Connection failure
+- [x] Timeout (socket send/receive timeout настроен)
 - [ ] Invalid message
 - [ ] Reconnect
 
 Следующая рабочая задача проекта: выбрать сетевой transport и зафиксировать
 решение в `DECISIONS.md`, затем реализовать локально проверенный обмен
 `RequestVote` и heartbeat через этот transport.
+
+Первый transport-подэтап завершен: POSIX TCP и loopback-тесты добавлены.
+Следующий подэтап — связать callbacks transport с `RaftNode`, чтобы election и
+heartbeat обменивались RPC через TCP, а не прямыми вызовами.
+
+Подэтап интеграции завершен: `RaftNode::run_election_round()` и
+`RaftNode::send_heartbeat()` используют TCP transport, что проверено отдельными
+тестами сетевого election и heartbeat.
+
+Добавлен 3-node TCP cluster test: выбор лидера, heartbeat и ручной failover
+после остановки transport старого лидера.
+
+Следующая задача: добавить автоматический цикл обработки election timeout и
+сетевой failover без прямого вызова `run_election_round()` из теста.
+
+Автоматический цикл добавлен через `RaftCluster::tick()`: election timeout,
+RequestVote, heartbeat и failover проверяются без прямого вызова
+`run_election_round()`.
 
 ---
 
@@ -148,123 +166,143 @@
 
 # PHASE 6 — Raft Log
 
-- [ ] Реализовать LogEntry
-- [ ] Реализовать log storage
-- [ ] Реализовать append
-- [ ] Реализовать log index
-- [ ] Реализовать previousLogIndex
-- [ ] Реализовать previousLogTerm
-- [ ] Реализовать conflict detection
-- [ ] Реализовать conflict resolution
+- [x] Реализовать LogEntry
+- [x] Реализовать log storage (in-memory vector внутри RaftNode)
+- [x] Реализовать append
+- [x] Реализовать log index
+- [x] Реализовать previousLogIndex
+- [x] Реализовать previousLogTerm
+- [x] Реализовать conflict detection
+- [x] Реализовать conflict resolution
 
 ## Tests
 
-- [ ] Append entry
-- [ ] Replicate entry
-- [ ] Reject incorrect prevLogIndex
-- [ ] Reject incorrect prevLogTerm
-- [ ] Resolve conflicting entries
-- [ ] Replicate multiple entries
+- [x] Append entry
+- [x] Replicate entry
+- [x] Reject incorrect prevLogIndex
+- [x] Reject incorrect prevLogTerm
+- [x] Resolve conflicting entries
+- [x] Replicate multiple entries
+
+Этап log replication завершен в памяти узлов и через TCP transport. Commit,
+`nextIndex`/`matchIndex` и применение команд к state machine остаются отдельным
+следующим этапом.
 
 ---
 
 # PHASE 7 — Commit
 
-- [ ] Реализовать commitIndex
-- [ ] Реализовать matchIndex
-- [ ] Реализовать nextIndex
-- [ ] Реализовать majority commit
-- [ ] Реализовать lastApplied
-- [ ] Реализовать application of committed entries
+- [x] Реализовать commitIndex
+- [x] Реализовать matchIndex
+- [x] Реализовать nextIndex
+- [x] Реализовать majority commit
+- [x] Реализовать lastApplied
+- [x] Реализовать application of committed entries (в `applied_entries_`, без KV)
 
 ## Tests
 
-- [ ] Commit with 3/5 nodes
-- [ ] No commit without quorum
-- [ ] Apply committed command
-- [ ] Leader updates commitIndex
-- [ ] Follower applies committed entry
+- [x] Commit with 3/5 nodes (проверено на quorum 2/3)
+- [x] No commit without quorum
+- [x] Apply committed command
+- [x] Leader updates commitIndex
+- [x] Follower applies committed entry
+
+Этап Commit завершен. `applied_entries_` пока является промежуточным Raft-side
+результатом; изменение KV storage будет реализовано на этапе State Machine.
 
 ---
 
 # PHASE 8 — KV State Machine
 
-- [ ] Создать KV interface
-- [ ] Реализовать in-memory storage
-- [ ] PUT
-- [ ] GET
-- [ ] DELETE
-- [ ] Command serialization
-- [ ] Apply command
+- [x] Создать StateMachine interface
+- [x] Реализовать in-memory storage
+- [x] PUT
+- [x] GET
+- [x] DELETE
+- [x] Command serialization
+- [x] Apply command
 
 ## Tests
 
-- [ ] PUT/GET
-- [ ] DELETE
-- [ ] Missing key
-- [ ] Multiple keys
-- [ ] State machine deterministic behavior
+- [x] PUT/GET
+- [x] DELETE
+- [x] Missing key
+- [x] Multiple keys
+- [x] State machine deterministic behavior
+
+State Machine подключена к commit/apply path через `attach_state_machine()`.
+Uncommitted entries не изменяют KV storage.
 
 ---
 
 # PHASE 9 — Distributed KV
 
-- [ ] Передавать KV commands через Raft
-- [ ] Leader принимает write
-- [ ] Follower не принимает write как leader
-- [ ] Replicate write
-- [ ] Commit write
-- [ ] Apply write
-- [ ] Return result to client
+- [x] Передавать KV commands через Raft
+- [x] Leader принимает write
+- [x] Follower не принимает write как leader
+- [x] Replicate write
+- [x] Commit write
+- [x] Apply write
+- [x] Return result to client/service
 
 ## Tests
 
-- [ ] PUT through leader
-- [ ] GET after PUT
-- [ ] Data replicated to followers
-- [ ] Leader failure
-- [ ] New leader continues operations
-- [ ] Old leader rejoins
-- [ ] Old leader catches up
+- [x] PUT through leader
+- [x] GET after PUT
+- [x] Data replicated to followers (Raft log)
+- [x] Leader failure
+- [x] New leader continues operations (Raft layer)
+- [x] Old leader rejoins
+- [x] Old leader catches up
+
+Добавлен синхронный `KvService` с классифицированными результатами
+`NotLeader`/`NotCommitted`. Client retry, leader discovery и linearizable read
+protocol остаются отдельными этапами.
 
 ---
 
 # PHASE 10 — Linearizability
 
-- [ ] Формально определить linearizable operation model
-- [ ] Определить linearizable GET mechanism
-- [ ] Зафиксировать решение в DECISIONS.md
-- [ ] Реализовать mechanism
+- [x] Формально определить linearizable operation model
+- [x] Определить linearizable GET mechanism
+- [x] Зафиксировать решение в DECISIONS.md
+- [x] Реализовать mechanism
 - [ ] Добавить concurrent client tests
-- [ ] Добавить leader change tests
-- [ ] Добавить stale read tests
+- [x] Добавить leader change tests
+- [x] Добавить stale read tests
 
 ## Проверки
 
-- [ ] Write → immediate read
+- [x] Write → immediate read (через leadership quorum confirmation)
 - [ ] Concurrent reads/writes
-- [ ] Read during leader change
-- [ ] Read from follower
-- [ ] Read after failover
+- [x] Read during leader change (higher term probe)
+- [x] Read from follower (отклоняется `NotLeader`)
+- [x] Read after failover (через актуального leader)
+
+Linearizable GET использует синхронное majority-подтверждение текущего leader
+через пустой `AppendEntries`. Concurrent client tests остаются отдельной задачей.
 
 ---
 
 # PHASE 11 — CAS
 
-- [ ] Определить CAS command
-- [ ] Реализовать CompareAndSet
-- [ ] CAS success
-- [ ] CAS failure
-- [ ] CAS через Raft
-- [ ] CAS result replication
+- [x] Определить CAS command
+- [x] Реализовать CompareAndSet
+- [x] CAS success
+- [x] CAS failure
+- [x] CAS через Raft
+- [x] CAS result replication
 
 ## Tests
 
-- [ ] Successful CAS
-- [ ] Failed CAS
+- [x] Successful CAS
+- [x] Failed CAS
 - [ ] Concurrent CAS
-- [ ] CAS during leader change
+- [x] CAS during leader change (leader-only rejection/term semantics)
 - [ ] CAS after node recovery
+
+CAS реализован как committed Raft command. Concurrent client stress test и
+проверка после recovery остаются отдельными задачами.
 
 ---
 
@@ -272,33 +310,36 @@
 
 Перед началом:
 
-- [ ] Определить transaction model
-- [ ] Определить isolation semantics
-- [ ] Определить conflict semantics
-- [ ] Определить commit protocol
-- [ ] Зафиксировать решения в DECISIONS.md
+- [x] Определить transaction model
+- [x] Определить isolation semantics
+- [x] Определить conflict semantics
+- [x] Определить commit protocol
+- [x] Зафиксировать решения в DECISIONS.md
 
 ## Implementation
 
-- [ ] BEGIN
-- [ ] READ
-- [ ] WRITE
-- [ ] COMMIT
-- [ ] ABORT
-- [ ] Multi-key transaction
-- [ ] Conflict detection
-- [ ] Atomic commit
+- [x] BEGIN
+- [x] READ
+- [x] WRITE
+- [x] COMMIT
+- [x] ABORT
+- [x] Multi-key transaction
+- [x] Conflict detection
+- [x] Atomic commit
 
 ## Tests
 
-- [ ] Empty transaction
-- [ ] Single-key transaction
-- [ ] Multi-key transaction
-- [ ] Commit
-- [ ] Abort
-- [ ] Conflict
-- [ ] Concurrent transactions
-- [ ] Leader failure during transaction
+- [x] Empty transaction
+- [x] Single-key transaction
+- [x] Multi-key transaction
+- [x] Commit
+- [x] Abort
+- [x] Conflict
+- [x] Concurrent transactions
+- [x] Leader failure during transaction
+
+Транзакция реализована как одна атомарная `TransactionCommit` Raft-команда.
+Ошибки READ не теряются и не превращаются в пустой commit.
 
 ---
 
@@ -306,63 +347,69 @@
 
 Перед началом:
 
-- [ ] Определить persistent state
-- [ ] Определить log format
-- [ ] Определить recovery model
-- [ ] Зафиксировать решение в DECISIONS.md
+- [x] Определить persistent state
+- [x] Определить log format
+- [x] Определить recovery model
+- [x] Зафиксировать решение в DECISIONS.md
 
 ## Implementation
 
-- [ ] Persist currentTerm
-- [ ] Persist votedFor
-- [ ] Persist log
-- [ ] Load state on startup
-- [ ] Recover after crash
-- [ ] Validate corrupted data
+- [x] Persist currentTerm
+- [x] Persist votedFor
+- [x] Persist log
+- [x] Load state on startup
+- [x] Recover after crash
+- [x] Validate corrupted data
 
 ## Tests
 
-- [ ] Restart follower
-- [ ] Restart leader
-- [ ] Restart after committed entry
-- [ ] Restart after uncommitted entry
-- [ ] Recovery consistency
+- [x] Restart follower
+- [x] Restart leader
+- [x] Restart after committed entry
+- [x] Restart after uncommitted entry
+- [x] Recovery consistency
+
+Реализован учебный бинарный snapshot `RaftPersistence`; KV storage
+восстанавливается replay committed entries после подключения state machine.
 
 ---
 
 # PHASE 14 — Client Library
 
-- [ ] Client class
-- [ ] Node configuration
-- [ ] Connection handling
-- [ ] Leader hint
-- [ ] Leader discovery
-- [ ] PUT
-- [ ] GET
-- [ ] DELETE
-- [ ] CAS
-- [ ] Transactions
+- [x] Client class
+- [x] Node configuration
+- [x] Connection handling (in-process service references)
+- [x] Leader hint
+- [x] Leader discovery
+- [x] PUT
+- [x] GET
+- [x] DELETE
+- [x] CAS
+- [x] Transactions (stateless client-facing API через HTTP)
 
 ---
 
 # PHASE 15 — Retry
 
-- [ ] Define retryable errors
-- [ ] Define non-retryable errors
-- [ ] Implement timeout
-- [ ] Implement max attempts
-- [ ] Implement backoff
-- [ ] Update leader hint
-- [ ] Retry after leader failure
+- [x] Define retryable errors
+- [x] Define non-retryable errors
+- [x] Implement timeout
+- [x] Implement max attempts
+- [x] Implement backoff
+- [x] Update leader hint
+- [x] Retry after leader failure (service-level failover)
 
 ## Tests
 
-- [ ] Retry after connection error
-- [ ] Retry after NotLeader
-- [ ] Retry after timeout
-- [ ] Max attempts
-- [ ] No infinite retry
-- [ ] Safe write retry semantics
+- [x] Retry after connection error (represented by retryable service result)
+- [x] Retry after NotLeader
+- [x] Retry after timeout
+- [x] Max attempts
+- [x] No infinite retry
+- [x] Safe write retry semantics for CAS/committed service operations
+
+Добавлен in-process `Client`. Настоящий сетевой client protocol и HTTP/RPC
+connection handling остаются отдельным этапом API.
 
 ---
 
@@ -375,55 +422,71 @@
 - [ ] Update node health
 - [ ] Prefer known leader for linearizable writes
 
+## External HTTP API
+
+- [x] HTTP server lifecycle
+- [x] Health endpoint
+- [x] Status endpoint
+- [x] GET key endpoint
+- [x] PUT key endpoint
+- [x] DELETE key endpoint
+- [x] CAS endpoint
+- [x] Transaction endpoints
+- [x] HTTP client transport
+- [x] Leader hint over HTTP client
+
 ---
 
 # PHASE 17 — Dashboard Backend
 
-- [ ] Cluster status API
-- [ ] Node status API
-- [ ] Leader information
-- [ ] Term information
-- [ ] Commit index
-- [ ] Log index
-- [ ] Last applied
-- [ ] Node health
+- [x] Cluster status API
+- [x] Node status API
+- [x] Leader information
+- [x] Term information
+- [x] Commit index
+- [x] Log index
+- [x] Last applied
+- [x] Node health
 
 ---
 
 # PHASE 18 — Dashboard Frontend
 
-- [ ] Create React + TypeScript project
-- [ ] Cluster overview
-- [ ] Node cards
-- [ ] Leader indicator
-- [ ] Follower indicator
-- [ ] Candidate indicator
-- [ ] Term visualization
-- [ ] Commit index visualization
-- [ ] Log replication visualization
-- [ ] Connection state
-- [ ] Request metrics
-- [ ] Error metrics
+- [x] Create React + TypeScript project
+- [x] Cluster overview
+- [x] Node cards
+- [x] Leader indicator
+- [x] Follower indicator
+- [x] Candidate indicator
+- [x] Term visualization
+- [x] Commit index visualization
+- [x] Log replication visualization
+- [x] Connection state
+- [x] Request metrics
+- [x] Error metrics
 
 ## Live updates
 
-- [ ] Choose SSE or WebSocket
-- [ ] Implement live node status
-- [ ] Implement leader change event
-- [ ] Implement term update
-- [ ] Implement replication update
+- [x] Choose SSE for dashboard push updates
+- [x] Implement live node status
+- [x] Implement leader change event
+- [x] Implement term update
+- [x] Implement replication update
 
 ---
 
 # PHASE 19 — Cluster Orchestration
 
-- [ ] Dockerfile
-- [ ] Docker Compose
-- [ ] 5 node configuration
-- [ ] Network configuration
-- [ ] Dashboard container
+- [x] Dockerfile
+- [x] Docker Compose
+- [x] 5 node configuration
+- [x] Network configuration
+- [x] Dashboard container
 - [ ] Client demo
-- [ ] One-command startup
+- [x] One-command startup
+
+Runtime validation completed with `scripts/run_docker_compose_demo.sh`: all five
+nodes passed healthchecks and dashboard endpoints responded successfully.
 
 Target:
 
@@ -548,12 +611,16 @@ Cluster recovers
 
 # PHASE 21 — Testing
 
-- [ ] Unit tests
-- [ ] Integration tests
-- [ ] 5-node cluster tests
-- [ ] Leader failure
-- [ ] Follower failure
-- [ ] Node restart
+- [x] Unit tests
+- [~] Integration tests
+- [x] 3-node runtime process election smoke test
+- [x] 3-node HTTP API/client/failover smoke test
+- [x] 5-node runtime election/failure demo
+- [x] Leader failure
+- [x] Follower failure
+- [x] Node process restart/recovery smoke test
+- [x] Persistence validation regression tests
+- [x] Transaction read-set regression test
 - [ ] Network delay
 - [ ] Network partition
 - [ ] Concurrent requests
@@ -621,18 +688,26 @@ Cluster recovers
 
 На данный момент не начинать одновременно несколько больших подсистем.
 
-Приоритет:
+Приоритет следующей разработки:
 
-1. Project skeleton
-2. CMake
-3. Tests
-4. Networking decision
-5. Raft interfaces
-6. Leader election
-7. Heartbeat
-8. Log replication
-9. Commit
-10. KV state machine
+1. Добавить network partition/delay и concurrent client tests
+2. Concurrent, network partition/delay и performance tests
+3. README, проектная документация и подготовка к защите
+
+3-node runtime smoke-сценарий реализован в `scripts/run_three_nodes.sh`: он
+запускает три отдельных `raft_node`, проверяет выбор лидера и останавливает
+процессы через `SIGTERM`.
+
+5-node failure demo реализован в `scripts/run_five_nodes_failure_demo.sh`: он
+проверяет выбор лидера, отказ лидера, потерю quorum и восстановление процессов.
+
+5-node catch-up demo реализован в `scripts/run_five_nodes_catchup_demo.sh`: он
+останавливает follower до новых committed entries, перезапускает его и
+проверяет `log=3`, `commit=3`, `applied=3` после rejoin.
+
+Transaction HTTP smoke-сценарий реализован в
+`scripts/run_three_nodes_transaction_http_demo.sh`: он проверяет stateless
+commit полного operation list и чтение committed значения.
 
 После завершения каждого крупного этапа:
 

@@ -5,12 +5,36 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 add_library(raft_core
+    src/cluster/raft_cluster.cpp
     src/raft/raft_node.cpp
+    src/raft/persistence.cpp
+    src/network/tcp_transport.cpp
+    src/network/http_server.cpp
     src/storage/in_memory_storage.cpp
+    src/storage/state_machine.cpp
+    src/server/kv_service.cpp
+    src/server/transaction.cpp
+    src/client/client.cpp
+    src/client/http_client.cpp
 )
 target_include_directories(raft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(raft_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(raft_core PUBLIC Threads::Threads)
+
+add_executable(raft_node
+    src/server/main.cpp
+)
+target_link_libraries(raft_node PRIVATE raft_core)
+target_compile_options(raft_node PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(dashboard_backend
+    src/dashboard/main.cpp
+)
+target_link_libraries(dashboard_backend PRIVATE raft_core)
+target_compile_options(dashboard_backend PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
 find_package(GTest REQUIRED)
@@ -19,6 +43,13 @@ add_executable(raft_unit_tests
     tests/unit/types_test.cpp
     tests/unit/storage_test.cpp
     tests/unit/raft_node_test.cpp
+    tests/unit/transport_test.cpp
+    tests/unit/kv_service_test.cpp
+    tests/unit/client_test.cpp
+    tests/unit/transaction_test.cpp
+    tests/unit/persistence_test.cpp
+    tests/unit/http_server_test.cpp
+    tests/unit/http_client_test.cpp
 )
 target_link_libraries(raft_unit_tests PRIVATE raft_core GTest::gtest_main)
 

@@ -6,6 +6,27 @@
 
 using namespace raftkv;
 
+namespace {
+
+class ReplicationTransport final : public Transport {
+public:
+    explicit ReplicationTransport(bool success) : success_(success) {}
+
+    RequestVoteResponse send_request_vote(NodeId, const RequestVoteRequest&) override {
+        return {.term = 1, .vote_granted = true};
+    }
+
+    AppendEntriesResponse send_append_entries(NodeId, const AppendEntriesRequest& request) override {
+        requests.push_back(request);
+        return {.term = 1, .success = success_};
+    }
+
+    bool success_;
+    std::vector<AppendEntriesRequest> requests;
+};
+
+} // namespace
+
 TEST(RaftNode, StartsWithInitialFollowerState) {
     const RaftNode node(1, {2, 3, 4, 5});
 
@@ -42,6 +63,128 @@ TEST(RaftNode, GrantsOneVotePerTerm) {
     EXPECT_TRUE(repeat.vote_granted);
     ASSERT_TRUE(node.voted_for().has_value());
     EXPECT_EQ(node.voted_for().value(), 1U);
+}
+
+TEST(RaftNode, RejectsCandidateWithOlderLog) {
+    RaftNode follower(2, {1});
+    ASSERT_TRUE(follower.handle_append_entries({
+        .term = 1, .leader_id = 3, .prev_log_index = 0, .prev_log_term = 0,
+        .entries = {{1, 1, {CommandType::Put, "key", "value"}}}, .leader_commit = 0}).success);
+
+    const auto response = follower.handle_request_vote({.term = 2, .candidate_id = 1,
+                                                        .last_log_index = 0, .last_log_term = 0});
+    EXPECT_FALSE(response.vote_granted);
+}
+
+TEST(RaftNode, AppendsEntriesAndResolvesConflictingSuffix) {
+    RaftNode follower(2, {1});
+    const auto first = follower.handle_append_entries({
+        .term = 1, .leader_id = 1, .prev_log_index = 0, .prev_log_term = 0,
+        .entries = {{1, 1, {CommandType::Put, "a", "one"}}}, .leader_commit = 0});
+    ASSERT_TRUE(first.success);
+    ASSERT_EQ(follower.log().size(), 1U);
+
+    const auto second = follower.handle_append_entries({
+        .term = 2, .leader_id = 1, .prev_log_index = 0, .prev_log_term = 0,
+        .entries = {{2, 1, {CommandType::Put, "a", "two"}},
+                    {2, 2, {CommandType::Put, "b", "value"}}}, .leader_commit = 0});
+
+    ASSERT_TRUE(second.success);
+    ASSERT_EQ(follower.log().size(), 2U);
+    EXPECT_EQ(follower.log()[0].term, 2U);
+    EXPECT_EQ(follower.log()[0].command.value, "two");
+    EXPECT_EQ(follower.log()[1].index, 2U);
+}
+
+TEST(RaftNode, RejectsAppendEntriesWithMismatchedPreviousLog) {
+    RaftNode follower(2, {1});
+    const auto response = follower.handle_append_entries({
+        .term = 1, .leader_id = 1, .prev_log_index = 1, .prev_log_term = 1,
+        .entries = {}, .leader_commit = 0});
+    EXPECT_FALSE(response.success);
+}
+
+TEST(RaftNode, CommitsEntryAfterMajorityReplication) {
+    RaftNode leader(1, {2, 3});
+    leader.start_election();
+    leader.handle_request_vote_response(2, {1, true});
+    ASSERT_EQ(leader.role(), NodeRole::Leader);
+    leader.append_entry({.type = CommandType::Put, .key = "key", .value = "value"});
+
+    ReplicationTransport transport(true);
+    leader.replicate_log(transport);
+
+    EXPECT_EQ(transport.requests.size(), 2U);
+    EXPECT_EQ(leader.commit_index(), 1U);
+    EXPECT_EQ(leader.last_applied(), 1U);
+    ASSERT_EQ(leader.applied_entries().size(), 1U);
+    EXPECT_EQ(leader.applied_entries()[0].command.key, "key");
+}
+
+TEST(RaftNode, DoesNotCommitEntryWithoutQuorum) {
+    RaftNode leader(1, {2, 3});
+    leader.start_election();
+    leader.handle_request_vote_response(2, {1, true});
+    ASSERT_EQ(leader.role(), NodeRole::Leader);
+    leader.append_entry({.type = CommandType::Put, .key = "key", .value = "value"});
+
+    ReplicationTransport transport(false);
+    leader.replicate_log(transport);
+
+    EXPECT_EQ(leader.commit_index(), 0U);
+    EXPECT_EQ(leader.last_applied(), 0U);
+    EXPECT_TRUE(leader.applied_entries().empty());
+}
+
+TEST(RaftNode, FollowerAppliesLeaderCommitIndex) {
+    RaftNode follower(2, {1});
+    const auto response = follower.handle_append_entries({
+        .term = 1,
+        .leader_id = 1,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = {{1, 1, {CommandType::Put, "key", "value"}}},
+        .leader_commit = 1});
+
+    ASSERT_TRUE(response.success);
+    EXPECT_EQ(follower.commit_index(), 1U);
+    EXPECT_EQ(follower.last_applied(), 1U);
+    ASSERT_EQ(follower.applied_entries().size(), 1U);
+    EXPECT_EQ(follower.applied_entries()[0].command.value, "value");
+}
+
+TEST(RaftNode, AppliesCommittedEntryToAttachedStateMachine) {
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    RaftNode follower(2, {1});
+    follower.attach_state_machine(state_machine);
+
+    const auto response = follower.handle_append_entries({
+        .term = 1,
+        .leader_id = 1,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = {{1, 1, {CommandType::Put, "key", "value"}}},
+        .leader_commit = 1});
+
+    ASSERT_TRUE(response.success);
+    ASSERT_TRUE(storage.get("key").has_value());
+    EXPECT_EQ(storage.get("key").value(), "value");
+}
+
+TEST(RaftNode, DoesNotApplyUncommittedEntryToStateMachine) {
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    RaftNode leader(1, {2});
+    leader.attach_state_machine(state_machine);
+    leader.start_election();
+    leader.handle_request_vote_response(2, {1, true});
+    ASSERT_EQ(leader.role(), NodeRole::Leader);
+
+    leader.append_entry({CommandType::Put, "key", "value"});
+
+    EXPECT_FALSE(storage.contains("key"));
+    EXPECT_EQ(leader.commit_index(), 0U);
 }
 
 TEST(RaftNode, CandidateBecomesLeaderAfterMajorityVotes) {

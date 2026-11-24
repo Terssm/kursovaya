@@ -1,4 +1,5 @@
 #include "storage/storage.hpp"
+#include "storage/state_machine.hpp"
 
 #include <gtest/gtest.h>
 
@@ -31,4 +32,34 @@ TEST(InMemoryStorage, PutReplacesExistingValue) {
 
     EXPECT_EQ(storage.get("key").value(), "new");
     EXPECT_EQ(storage.size(), 1U);
+}
+
+TEST(KeyValueStateMachine, AppliesPutAndDeleteCommands) {
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+
+    state_machine.apply({.term = 1, .index = 1,
+                         .command = {CommandType::Put, "key", "value"}});
+    ASSERT_TRUE(storage.get("key").has_value());
+    EXPECT_EQ(storage.get("key").value(), "value");
+
+    state_machine.apply({.term = 1, .index = 2,
+                         .command = {CommandType::Delete, "key", ""}});
+    EXPECT_FALSE(storage.contains("key"));
+}
+
+TEST(KeyValueStateMachine, AppliesCompareAndSetAtomically) {
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    storage.put("key", "old");
+
+    const auto failed = state_machine.apply({.term = 1, .index = 1,
+        .command = {CommandType::CompareAndSet, "key", "new", "wrong"}});
+    EXPECT_FALSE(failed.success);
+    EXPECT_EQ(storage.get("key").value(), "old");
+
+    const auto succeeded = state_machine.apply({.term = 1, .index = 2,
+        .command = {CommandType::CompareAndSet, "key", "new", "old"}});
+    EXPECT_TRUE(succeeded.success);
+    EXPECT_EQ(storage.get("key").value(), "new");
 }

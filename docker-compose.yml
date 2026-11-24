@@ -1,0 +1,95 @@
+services:
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - --id
+      - "1"
+      - --bind
+      - 0.0.0.0:5001
+      - --peer
+      - 2=node2:5002
+      - --peer
+      - 3=node3:5003
+      - --peer
+      - 4=node4:5004
+      - --peer
+      - 5=node5:5005
+      - --data
+      - /var/lib/raft/node-1.snapshot
+      - --http-bind
+      - 0.0.0.0:6001
+    volumes: [node1-data:/var/lib/raft]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6001/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  node2:
+    extends: node1
+    command: [--id, "2", --bind, 0.0.0.0:5002, --peer, 1=node1:5001, --peer, 3=node3:5003, --peer, 4=node4:5004, --peer, 5=node5:5005, --data, /var/lib/raft/node-2.snapshot, --http-bind, 0.0.0.0:6002]
+    volumes: [node2-data:/var/lib/raft]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6002/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  node3:
+    extends: node1
+    command: [--id, "3", --bind, 0.0.0.0:5003, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 4=node4:5004, --peer, 5=node5:5005, --data, /var/lib/raft/node-3.snapshot, --http-bind, 0.0.0.0:6003]
+    volumes: [node3-data:/var/lib/raft]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6003/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  node4:
+    extends: node1
+    command: [--id, "4", --bind, 0.0.0.0:5004, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 3=node3:5003, --peer, 5=node5:5005, --data, /var/lib/raft/node-4.snapshot, --http-bind, 0.0.0.0:6004]
+    volumes: [node4-data:/var/lib/raft]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6004/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  node5:
+    extends: node1
+    command: [--id, "5", --bind, 0.0.0.0:5005, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 3=node3:5003, --peer, 4=node4:5004, --data, /var/lib/raft/node-5.snapshot, --http-bind, 0.0.0.0:6005]
+    volumes: [node5-data:/var/lib/raft]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6005/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  dashboard_backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: [/usr/local/bin/dashboard_backend]
+    command: [--bind, 0.0.0.0:5900, --node, 1=node1:6001, --node, 2=node2:6002, --node, 3=node3:6003, --node, 4=node4:6004, --node, 5=node5:6005]
+    ports: ["5900:5900"]
+    depends_on:
+      node1: {condition: service_healthy}
+      node2: {condition: service_healthy}
+      node3: {condition: service_healthy}
+      node4: {condition: service_healthy}
+      node5: {condition: service_healthy}
+
+  dashboard:
+    build: ./dashboard
+    ports: ["8080:80"]
+    depends_on:
+      dashboard_backend: {condition: service_started}
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:
+  node5-data:

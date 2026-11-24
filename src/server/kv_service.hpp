@@ -1,0 +1,52 @@
+#pragma once
+
+#include "network/transport.hpp"
+#include "raft/raft_node.hpp"
+#include "storage/storage.hpp"
+
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace raftkv {
+
+enum class ServiceError {
+    None,
+    NotLeader,
+    NotCommitted,
+    NoQuorum,
+    Conflict,
+    Timeout,
+};
+
+struct WriteResult {
+    ServiceError error{ServiceError::None};
+    LogIndex index{0};
+
+    bool ok() const noexcept { return error == ServiceError::None; }
+};
+
+struct ReadResult {
+    ServiceError error{ServiceError::None};
+    std::optional<std::string> value;
+
+    bool ok() const noexcept { return error == ServiceError::None; }
+};
+
+class KvService {
+public:
+    KvService(RaftNode& raft, Transport& transport, Storage& storage);
+
+    WriteResult put(std::string key, std::string value);
+    WriteResult erase(std::string key);
+    WriteResult compare_and_set(std::string key, std::string expected_value, std::string new_value);
+    WriteResult commit_transaction(std::vector<TransactionOperation> operations);
+    ReadResult get(const std::string& key);
+
+private:
+    RaftNode& raft_;
+    Transport& transport_;
+    Storage& storage_;
+};
+
+} // namespace raftkv

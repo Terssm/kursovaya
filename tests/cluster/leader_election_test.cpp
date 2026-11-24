@@ -1,7 +1,10 @@
 #include "raft/raft_node.hpp"
+#include "cluster/raft_cluster.hpp"
+#include "network/transport.hpp"
 
 #include <array>
 #include <chrono>
+#include <map>
 
 #include <gtest/gtest.h>
 
@@ -131,4 +134,104 @@ TEST(HeartbeatCluster, LeaderMaintainsLeadershipWithHeartbeats) {
         EXPECT_TRUE(heartbeat->entries.empty());
         EXPECT_EQ(leader.role(), NodeRole::Leader);
     }
+}
+
+TEST(NetworkCluster, ThreeNodesElectLeaderAndReplicateHeartbeat) {
+    using namespace std::chrono_literals;
+
+    RaftNode node1(1, {2, 3}, 100ms, 100ms, 50ms);
+    RaftNode node2(2, {1, 3}, 100ms, 100ms, 50ms);
+    RaftNode node3(3, {1, 2}, 100ms, 100ms, 50ms);
+
+    TcpTransport transport1(1, {"127.0.0.1", 0}, {});
+    TcpTransport transport2(2, {"127.0.0.1", 0}, {});
+    TcpTransport transport3(3, {"127.0.0.1", 0}, {});
+
+    transport1.set_request_vote_handler([&node1](const RequestVoteRequest& request) {
+        return node1.handle_request_vote(request);
+    });
+    transport1.set_append_entries_handler([&node1](const AppendEntriesRequest& request) {
+        return node1.handle_append_entries(request);
+    });
+    transport2.set_request_vote_handler([&node2](const RequestVoteRequest& request) {
+        return node2.handle_request_vote(request);
+    });
+    transport2.set_append_entries_handler([&node2](const AppendEntriesRequest& request) {
+        return node2.handle_append_entries(request);
+    });
+    transport3.set_request_vote_handler([&node3](const RequestVoteRequest& request) {
+        return node3.handle_request_vote(request);
+    });
+    transport3.set_append_entries_handler([&node3](const AppendEntriesRequest& request) {
+        return node3.handle_append_entries(request);
+    });
+
+    transport1.start();
+    transport2.start();
+    transport3.start();
+
+    const auto endpoint1 = TcpEndpoint{"127.0.0.1", transport1.port()};
+    const auto endpoint2 = TcpEndpoint{"127.0.0.1", transport2.port()};
+    const auto endpoint3 = TcpEndpoint{"127.0.0.1", transport3.port()};
+    transport1.set_peer_endpoint(2, endpoint2);
+    transport1.set_peer_endpoint(3, endpoint3);
+    transport2.set_peer_endpoint(1, endpoint1);
+    transport2.set_peer_endpoint(3, endpoint3);
+    transport3.set_peer_endpoint(1, endpoint1);
+    transport3.set_peer_endpoint(2, endpoint2);
+
+    node1.run_election_round(transport1);
+    ASSERT_EQ(node1.role(), NodeRole::Leader);
+    EXPECT_EQ(node1.current_term(), 1U);
+    EXPECT_EQ(node2.current_term(), 1U);
+    EXPECT_EQ(node3.current_term(), 1U);
+
+    const auto heartbeat = node1.tick_heartbeat(50ms);
+    ASSERT_TRUE(heartbeat.has_value());
+    node1.send_heartbeat(transport1, heartbeat.value());
+    EXPECT_EQ(node2.leader_id(), std::optional<NodeId>{1});
+    EXPECT_EQ(node3.leader_id(), std::optional<NodeId>{1});
+
+    transport1.stop();
+    node2.run_election_round(transport2);
+
+    EXPECT_EQ(node2.role(), NodeRole::Leader);
+    EXPECT_EQ(node2.current_term(), 2U);
+    EXPECT_EQ(node3.current_term(), 2U);
+
+    const auto new_heartbeat = node2.tick_heartbeat(50ms);
+    ASSERT_TRUE(new_heartbeat.has_value());
+    node2.send_heartbeat(transport2, new_heartbeat.value());
+    EXPECT_EQ(node3.leader_id(), std::optional<NodeId>{2});
+
+    // The stopped node cannot learn the new term until it reconnects.
+    EXPECT_EQ(node1.role(), NodeRole::Leader);
+    transport2.stop();
+    transport3.stop();
+}
+
+TEST(NetworkCluster, AutomaticTickElectsLeaderAndFailsOver) {
+    using namespace std::chrono_literals;
+    RaftCluster cluster(3);
+
+    cluster.tick(100ms);
+
+    ASSERT_EQ(cluster.node(1).role(), NodeRole::Leader);
+    EXPECT_EQ(cluster.node(1).current_term(), 1U);
+    EXPECT_EQ(cluster.node(2).current_term(), 1U);
+    EXPECT_EQ(cluster.node(3).current_term(), 1U);
+
+    cluster.tick(50ms);
+    EXPECT_EQ(cluster.node(2).leader_id(), std::optional<NodeId>{1});
+    EXPECT_EQ(cluster.node(3).leader_id(), std::optional<NodeId>{1});
+
+    cluster.stop_node(1);
+    // Node 2 has the next timeout (150 ms); node 3 must not start a competing
+    // round in the same scheduler step (its timeout is 200 ms).
+    cluster.tick(150ms);
+
+    ASSERT_EQ(cluster.node(2).role(), NodeRole::Leader);
+    EXPECT_EQ(cluster.node(2).current_term(), 2U);
+    EXPECT_EQ(cluster.node(3).current_term(), 2U);
+    EXPECT_EQ(cluster.node(3).leader_id(), std::optional<NodeId>{2});
 }
