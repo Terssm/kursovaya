@@ -1,6 +1,6 @@
 # CURRENT_STATE.md
 
-Последнее обновление: 2026-11-23
+Последнее обновление: 2026-11-24
 
 ---
 
@@ -93,6 +93,10 @@ deployment пока не реализован.
   агрегацию состояния трёх runtime-узлов.
 - Dashboard smoke-тест проверяет `/api/metrics` и получение SSE `snapshot`
   event через `/api/events`.
+- Compose smoke-тест проверяет сборку образов, запуск пяти узлов, healthcheck
+  узлов, dashboard backend, frontend и `/api/cluster`.
+- Docker Engine используется через context `default`; Compose окружение успешно
+  запускалось после переключения с недоступного `desktop-linux` context.
 - `git diff --check` проходит.
 
 ## Ограничения
@@ -124,6 +128,9 @@ deployment пока не реализован.
   frontend запустились, `/api/cluster` ответил успешно.
 - Пользовательские подписи dashboard переведены на русский язык; технические
   поля Raft и API-идентификаторы сохранены без изменений.
+- Вручную проверен Compose-сценарий: лидер `node5` принял `PUT`, запись получила
+  commit и была применена на followers; после остановки лидера `node4` был избран
+  новым лидером.
 
 ---
 

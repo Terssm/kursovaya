@@ -415,12 +415,12 @@ connection handling остаются отдельным этапом API.
 
 # PHASE 16 — Client Load Balancing
 
-- [ ] Define balancing strategy
-- [ ] Maintain node list
-- [ ] Select node
-- [ ] Handle unavailable node
-- [ ] Update node health
-- [ ] Prefer known leader for linearizable writes
+- [x] Define balancing strategy (known leader first, then bounded retry)
+- [x] Maintain node list
+- [x] Select node
+- [x] Handle unavailable node
+- [x] Update node health through retry/leader responses
+- [x] Prefer known leader for linearizable writes
 
 ## External HTTP API
 
@@ -482,7 +482,7 @@ connection handling остаются отдельным этапом API.
 - [x] 5 node configuration
 - [x] Network configuration
 - [x] Dashboard container
-- [ ] Client demo
+- [ ] Client demo (manual Compose PUT/GET verified; scripted demo remains)
 - [x] One-command startup
 
 Runtime validation completed with `scripts/run_docker_compose_demo.sh`: all five
@@ -612,7 +612,7 @@ Cluster recovers
 # PHASE 21 — Testing
 
 - [x] Unit tests
-- [~] Integration tests
+- [x] Integration tests
 - [x] 3-node runtime process election smoke test
 - [x] 3-node HTTP API/client/failover smoke test
 - [x] 5-node runtime election/failure demo
@@ -625,8 +625,8 @@ Cluster recovers
 - [ ] Network partition
 - [ ] Concurrent requests
 - [ ] CAS concurrency
-- [ ] Transaction conflicts
-- [ ] Client retry
+- [x] Transaction conflicts
+- [x] Client retry
 
 ---
 
@@ -691,7 +691,7 @@ Cluster recovers
 Приоритет следующей разработки:
 
 1. Добавить network partition/delay и concurrent client tests
-2. Concurrent, network partition/delay и performance tests
+2. Добавить scripted Docker client demo и performance measurements
 3. README, проектная документация и подготовка к защите
 
 3-node runtime smoke-сценарий реализован в `scripts/run_three_nodes.sh`: он

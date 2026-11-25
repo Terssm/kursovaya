@@ -1,3 +1,69 @@
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --parallel
+docker compose up --build -d (docker compose down --volumes --remove-orphans)
+
+
+http://127.0.0.1:8080/
+
+
+docker compose exec node5 sh -c \
+  'wget -qO- \
+   --method=PUT \
+   --header="Content-Type: application/json" \
+   --body-data="{\"value\":\"hello\"}" \
+   http://127.0.0.1:6005/kv/course-key'
+
+
+docker compose exec node5 \
+  wget -qO- \
+  http://127.0.0.1:6005/kv/course-key
+
+tests
+
+docker compose exec node5 sh -c \
+  'wget -qO- \
+   --method=DELETE \
+   http://127.0.0.1:6005/kv/course-key'
+
+
+
+docker compose exec node5 sh -c \
+  'wget -qO- \
+   --method=POST \
+   --header="Content-Type: application/json" \
+   --body-data="{\"expected\":\"hello\",\"value\":\"new-value\"}" \
+   http://127.0.0.1:6005/kv/course-key/cas'
+
+
+docker compose exec node5 \
+  wget -qO- \
+  http://127.0.0.1:6005/status
+
+
+loss tests
+
+docker compose exec node3 sh -c \
+  'wget -S -O- \
+   --method=PUT \
+   --header="Content-Type: application/json" \
+   --body-data="{\"value\":\"wrong-place\"}" \
+   http://127.0.0.1:6003/kv/test-key'
+
+
+
+
+docker compose stop node5
+
+
+curl -s http://127.0.0.1:5900/api/cluster
+
+docker compose exec node4 sh -c \
+  'wget -qO- \
+   --method=PUT \
+   --header="Content-Type: application/json" \
+   --body-data="{\"value\":\"after-failover\"}" \
+   http://127.0.0.1:6004/kv/after-failover'
+
+
+docker compose start node5
+
+
 ctest --test-dir build --output-on-failure
