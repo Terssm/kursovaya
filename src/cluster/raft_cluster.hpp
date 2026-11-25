@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace raftkv {
@@ -20,6 +21,9 @@ public:
 
     void tick(std::chrono::milliseconds elapsed);
     void stop_node(NodeId id);
+    void set_link_blocked(NodeId from, NodeId to, bool blocked);
+    void set_link_delay(NodeId from, NodeId to, std::chrono::milliseconds delay);
+    std::optional<NodeId> leader_id() const;
     RaftNode& node(NodeId id);
     const RaftNode& node(NodeId id) const;
 

@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <atomic>
 
 namespace raftkv {
 namespace {
@@ -71,11 +73,36 @@ std::optional<std::string> json_field(const std::string& body, const std::string
     return body.substr(value_begin, value_end - value_begin);
 }
 
+std::optional<NodeId> header_node_id(const std::string& response, const std::string& name) {
+    std::istringstream lines(response);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto separator = line.find(':');
+        if (separator == std::string::npos) continue;
+        auto header_name = line.substr(0, separator);
+        std::transform(header_name.begin(), header_name.end(), header_name.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        auto expected_name = name;
+        std::transform(expected_name.begin(), expected_name.end(), expected_name.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (header_name != expected_name) continue;
+        try { return static_cast<NodeId>(std::stoul(line.substr(separator + 1))); }
+        catch (const std::exception&) { return std::nullopt; }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 HttpClient::HttpClient(std::vector<NodeId> nodes, std::map<NodeId, TcpEndpoint> endpoints,
                        ClientOptions options)
-    : nodes_(std::move(nodes)), endpoints_(std::move(endpoints)), options_(options) {}
+    : nodes_(std::move(nodes)), endpoints_(std::move(endpoints)), options_(options) {
+    static std::atomic<std::uint64_t> client_counter{1};
+    client_id_ = "http-client-" + std::to_string(client_counter.fetch_add(1));
+}
 
 std::vector<NodeId> HttpClient::attempt_order() const {
     std::vector<NodeId> result;
@@ -87,7 +114,8 @@ std::vector<NodeId> HttpClient::attempt_order() const {
 }
 
 HttpClient::Response HttpClient::request(NodeId node, const std::string& method,
-                                         const std::string& target, const std::string& body) const {
+                                          const std::string& target, const std::string& body,
+                                          const RequestIdentity& identity) const {
     const auto endpoint = endpoints_.find(node);
     if (endpoint == endpoints_.end()) throw TransportError("unknown HTTP node");
     SocketGuard socket(::socket(AF_INET, SOCK_STREAM, 0));
@@ -105,6 +133,8 @@ HttpClient::Response HttpClient::request(NodeId node, const std::string& method,
     }
     std::ostringstream request_data;
     request_data << method << ' ' << target << " HTTP/1.1\r\nHost: raftkv\r\n"
+                 << "X-Client-Id: " << identity.client_id << "\r\n"
+                 << "X-Request-Id: " << identity.request_id << "\r\n"
                  << "Content-Type: application/json\r\nContent-Length: " << body.size()
                  << "\r\nConnection: close\r\n\r\n" << body;
     const auto wire = request_data.str();
@@ -121,7 +151,9 @@ HttpClient::Response HttpClient::request(NodeId node, const std::string& method,
     int status = 0;
     if (!(headers >> version >> status)) throw TransportError("invalid HTTP response");
     const auto separator = response.find("\r\n\r\n");
-    return {.status = status, .body = separator == std::string::npos ? "" : response.substr(separator + 4)};
+    return {.status = status,
+            .body = separator == std::string::npos ? "" : response.substr(separator + 4),
+            .leader_id = header_node_id(response, "X-Raft-Leader")};
 }
 
 bool HttpClient::retryable(int status) const noexcept {
@@ -130,14 +162,20 @@ bool HttpClient::retryable(int status) const noexcept {
 
 void HttpClient::remember_leader(NodeId node) { leader_hint_ = node; }
 
+RequestIdentity HttpClient::next_identity() {
+    return {.client_id = client_id_, .request_id = std::to_string(next_request_id_++)};
+}
+
 WriteResult HttpClient::put(std::string key, std::string value) {
+    const auto identity = next_identity();
     WriteResult result{.error = ServiceError::Timeout};
     const auto attempts = std::max<std::size_t>(1, options_.max_attempts);
     for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto node : attempt_order()) {
             try {
                 const auto response = request(node, "PUT", "/kv/" + key,
-                    "{\"value\":\"" + escape_json(value) + "\"}");
+                    "{\"value\":\"" + escape_json(value) + "\"}", identity);
+                if (response.leader_id.has_value()) remember_leader(response.leader_id.value());
                 if (response.status == 200) { remember_leader(node); return {.error = ServiceError::None}; }
                 if (!retryable(response.status)) return {.error = response.status == 409 ? ServiceError::Conflict : ServiceError::NotLeader};
             } catch (const TransportError&) { result.error = ServiceError::Timeout; }
@@ -148,11 +186,13 @@ WriteResult HttpClient::put(std::string key, std::string value) {
 }
 
 WriteResult HttpClient::erase(std::string key) {
+    const auto identity = next_identity();
     const auto attempts = std::max<std::size_t>(1, options_.max_attempts);
     for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto node : attempt_order()) {
             try {
-                const auto response = request(node, "DELETE", "/kv/" + key, "");
+                const auto response = request(node, "DELETE", "/kv/" + key, "", identity);
+                if (response.leader_id.has_value()) remember_leader(response.leader_id.value());
                 if (response.status == 200) { remember_leader(node); return {.error = ServiceError::None}; }
                 if (!retryable(response.status)) return {.error = ServiceError::NotLeader};
             } catch (const TransportError&) {}
@@ -162,12 +202,14 @@ WriteResult HttpClient::erase(std::string key) {
 }
 
 WriteResult HttpClient::compare_and_set(std::string key, std::string expected_value, std::string new_value) {
+    const auto identity = next_identity();
     const auto attempts = std::max<std::size_t>(1, options_.max_attempts);
     for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto node : attempt_order()) {
             try {
                 const auto response = request(node, "POST", "/kv/" + key + "/cas",
-                    "{\"expected\":\"" + escape_json(expected_value) + "\",\"value\":\"" + escape_json(new_value) + "\"}");
+                    "{\"expected\":\"" + escape_json(expected_value) + "\",\"value\":\"" + escape_json(new_value) + "\"}", identity);
+                if (response.leader_id.has_value()) remember_leader(response.leader_id.value());
                 if (response.status == 200) { remember_leader(node); return {.error = ServiceError::None}; }
                 if (response.status == 409) return {.error = ServiceError::Conflict};
                 if (!retryable(response.status)) return {.error = ServiceError::NotLeader};
@@ -178,11 +220,13 @@ WriteResult HttpClient::compare_and_set(std::string key, std::string expected_va
 }
 
 WriteResult HttpClient::commit_transaction(const std::vector<TransactionOperation>& operations) {
+    const auto identity = next_identity();
     const auto attempts = std::max<std::size_t>(1, options_.max_attempts);
     for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto node : attempt_order()) {
             try {
-                const auto response = request(node, "POST", "/transactions/commit", transaction_json(operations));
+                const auto response = request(node, "POST", "/transactions/commit", transaction_json(operations), identity);
+                if (response.leader_id.has_value()) remember_leader(response.leader_id.value());
                 if (response.status == 200) { remember_leader(node); return {.error = ServiceError::None}; }
                 if (response.status == 409) return {.error = ServiceError::Conflict};
                 if (!retryable(response.status)) return {.error = ServiceError::NotLeader};
@@ -198,7 +242,8 @@ ReadResult HttpClient::get(const std::string& key) {
     for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto node : attempt_order()) {
             try {
-                const auto response = request(node, "GET", "/kv/" + key, "");
+                const auto response = request(node, "GET", "/kv/" + key, "", {});
+                if (response.leader_id.has_value()) remember_leader(response.leader_id.value());
                 if (response.status == 200) {
                     remember_leader(node);
                     return {.error = ServiceError::None, .value = json_field(response.body, "value")};

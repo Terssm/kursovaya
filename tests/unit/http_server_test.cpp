@@ -90,3 +90,18 @@ TEST(HttpServer, ServesStreamingEventsWithoutBlockingOtherRequests) {
     EXPECT_NE(regular_response.find("200 OK"), std::string::npos);
     server.stop();
 }
+
+TEST(HttpServer, WritesCustomResponseHeaders) {
+    HttpServer server("127.0.0.1", 0, [](const HttpRequest&) {
+        return HttpResponse{.status = 503, .body = "{\"error\":\"not_leader\"}",
+                            .headers = {{"X-Raft-Leader", "2"}}};
+    });
+    server.start();
+
+    const auto response = request(server.port(),
+        "GET /kv/key HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    EXPECT_NE(response.find("503 Service Unavailable"), std::string::npos);
+    EXPECT_NE(response.find("X-Raft-Leader: 2"), std::string::npos);
+    server.stop();
+}

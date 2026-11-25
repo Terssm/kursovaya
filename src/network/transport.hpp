@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <atomic>
+#include <mutex>
 
 namespace raftkv {
 
@@ -48,6 +49,8 @@ public:
     void stop();
     std::uint16_t port() const noexcept;
     void set_peer_endpoint(NodeId peer, TcpEndpoint endpoint);
+    void set_link_blocked(NodeId peer, bool blocked);
+    void set_link_delay(NodeId peer, std::chrono::milliseconds delay);
 
     RequestVoteResponse send_request_vote(NodeId target, const RequestVoteRequest& request) override;
     AppendEntriesResponse send_append_entries(NodeId target, const AppendEntriesRequest& request) override;
@@ -63,8 +66,15 @@ private:
     std::uint16_t bound_port_{0};
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
+    struct LinkFault {
+        bool blocked{false};
+        std::chrono::milliseconds delay{0};
+    };
+    std::map<NodeId, LinkFault> link_faults_;
+    mutable std::mutex link_faults_mutex_;
 
     void accept_loop();
+    void apply_link_fault(NodeId peer) const;
 };
 
 } // namespace raftkv

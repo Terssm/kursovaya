@@ -187,6 +187,42 @@ TEST(RaftNode, DoesNotApplyUncommittedEntryToStateMachine) {
     EXPECT_EQ(leader.commit_index(), 0U);
 }
 
+TEST(RaftNode, ReconcilesConflictingPersistedSuffixFromLeader) {
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    RaftNode follower(2, {1});
+    follower.attach_state_machine(state_machine);
+
+    ASSERT_TRUE(follower.handle_append_entries({
+        .term = 1,
+        .leader_id = 1,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = {
+            {1, 1, {CommandType::Put, "key", "old"}},
+            {1, 2, {CommandType::Put, "key", "stale"}},
+        },
+        .leader_commit = 1}).success);
+    EXPECT_EQ(follower.last_log_index(), 2U);
+    EXPECT_EQ(follower.commit_index(), 1U);
+    EXPECT_EQ(storage.get("key").value(), "old");
+
+    const auto response = follower.handle_append_entries({
+        .term = 2,
+        .leader_id = 1,
+        .prev_log_index = 1,
+        .prev_log_term = 1,
+        .entries = {{2, 2, {CommandType::Put, "key", "new"}}},
+        .leader_commit = 2});
+
+    ASSERT_TRUE(response.success);
+    EXPECT_EQ(follower.last_log_index(), 2U);
+    EXPECT_EQ(follower.log()[1].term, 2U);
+    EXPECT_EQ(follower.log()[1].command.value, "new");
+    EXPECT_EQ(follower.commit_index(), 2U);
+    EXPECT_EQ(storage.get("key").value(), "new");
+}
+
 TEST(RaftNode, CandidateBecomesLeaderAfterMajorityVotes) {
     RaftNode candidate(1, {2, 3, 4, 5});
     candidate.start_election();

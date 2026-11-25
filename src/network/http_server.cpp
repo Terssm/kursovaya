@@ -77,6 +77,7 @@ HttpRequest parse_request(const std::string& raw) {
             return static_cast<char>(std::tolower(c));
         });
         if (name == "content-length") content_length = std::stoull(header.substr(separator + 1));
+        request.headers[name] = header.substr(separator + 1);
     }
     if (content_length > 16 * 1024 * 1024) throw TransportError("HTTP body is too large");
     const auto body_start = header_end + 4;
@@ -128,8 +129,9 @@ void handle_client(int fd, const HttpServer::Handler& handler,
     std::ostringstream output;
     output << "HTTP/1.1 " << response.status << ' ' << reason_phrase(response.status) << "\r\n"
            << "Content-Type: " << response.content_type << "\r\n"
-           << "Content-Length: " << response.body.size() << "\r\n"
-           << "Connection: close\r\n\r\n" << response.body;
+           << "Content-Length: " << response.body.size() << "\r\n";
+    for (const auto& [name, value] : response.headers) output << name << ": " << value << "\r\n";
+    output << "Connection: close\r\n\r\n" << response.body;
     write_all(fd, output.str());
 }
 

@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <atomic>
 
 namespace raftkv {
 
@@ -28,6 +29,7 @@ private:
     struct Response {
         int status{0};
         std::string body;
+        std::optional<NodeId> leader_id;
     };
 
     std::vector<NodeId> nodes_;
@@ -37,9 +39,12 @@ private:
 
     std::vector<NodeId> attempt_order() const;
     Response request(NodeId node, const std::string& method, const std::string& target,
-                     const std::string& body) const;
+                     const std::string& body, const RequestIdentity& identity) const;
     bool retryable(int status) const noexcept;
     void remember_leader(NodeId node);
+    RequestIdentity next_identity();
+    std::string client_id_;
+    std::uint64_t next_request_id_{1};
 };
 
 class HttpTransaction final {

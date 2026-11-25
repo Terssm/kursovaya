@@ -2,6 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 using namespace raftkv;
 
 namespace {
@@ -99,4 +103,59 @@ TEST(Client, RetriesCompareAndSetOnlyForRetryableErrors) {
     ASSERT_TRUE(result.ok());
     EXPECT_EQ(storage.get("key").value(), "new");
     EXPECT_EQ(client.leader_hint().value(), 1U);
+}
+
+TEST(Client, ConcurrentCompareAndSetHasExactlyOneWinner) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    storage.put("counter", "initial");
+    KvService service(raft, transport, storage);
+
+    constexpr int client_count = 8;
+    std::atomic<int> successes{0};
+    std::vector<std::thread> workers;
+    workers.reserve(client_count);
+    for (int index = 0; index < client_count; ++index) {
+        workers.emplace_back([&service, &successes, index] {
+            Client client({1}, {{1, &service}});
+            const auto result = client.compare_and_set("counter", "initial", "winner-" + std::to_string(index));
+            if (result.ok()) ++successes;
+            else EXPECT_EQ(result.error, ServiceError::Conflict);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+
+    EXPECT_EQ(successes.load(), 1);
+    const auto value = storage.get("counter");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_TRUE(value->rfind("winner-", 0) == 0);
+}
+
+TEST(Client, ConcurrentWritesAreSerializedByService) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+
+    constexpr int client_count = 12;
+    std::atomic<int> successes{0};
+    std::vector<std::thread> workers;
+    workers.reserve(client_count);
+    for (int index = 0; index < client_count; ++index) {
+        workers.emplace_back([&service, &successes, index] {
+            Client client({1}, {{1, &service}});
+            if (client.put("key-" + std::to_string(index), "value").ok()) ++successes;
+        });
+    }
+    for (auto& worker : workers) worker.join();
+
+    EXPECT_EQ(successes.load(), client_count);
+    EXPECT_EQ(storage.size(), static_cast<std::size_t>(client_count));
 }

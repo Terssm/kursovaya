@@ -3,12 +3,36 @@
 #include "network/transport.hpp"
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <map>
+#include <optional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 using namespace raftkv;
+
+namespace {
+
+std::optional<NodeId> wait_for_leader(RaftCluster& cluster) {
+    using namespace std::chrono_literals;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        cluster.tick(25ms);
+        if (cluster.leader_id().has_value()) return cluster.leader_id();
+    }
+    return std::nullopt;
+}
+
+std::vector<NodeId> choose_minority(NodeId leader, std::size_t node_count) {
+    std::vector<NodeId> minority;
+    for (NodeId id = 1; id <= node_count && minority.size() < 2; ++id) {
+        if (id != leader) minority.push_back(id);
+    }
+    return minority;
+}
+
+} // namespace
 
 TEST(LeaderElectionCluster, FiveNodeClusterElectsCandidateWithThreeVotes) {
     std::array<RaftNode, 5> nodes{
@@ -214,24 +238,121 @@ TEST(NetworkCluster, AutomaticTickElectsLeaderAndFailsOver) {
     using namespace std::chrono_literals;
     RaftCluster cluster(3);
 
-    cluster.tick(100ms);
-
-    ASSERT_EQ(cluster.node(1).role(), NodeRole::Leader);
-    EXPECT_EQ(cluster.node(1).current_term(), 1U);
-    EXPECT_EQ(cluster.node(2).current_term(), 1U);
-    EXPECT_EQ(cluster.node(3).current_term(), 1U);
+    const auto initial_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(initial_leader.has_value());
+    const auto leader = initial_leader.value();
+    EXPECT_EQ(cluster.node(leader).role(), NodeRole::Leader);
 
     cluster.tick(50ms);
-    EXPECT_EQ(cluster.node(2).leader_id(), std::optional<NodeId>{1});
-    EXPECT_EQ(cluster.node(3).leader_id(), std::optional<NodeId>{1});
+    for (NodeId id = 1; id <= 3; ++id) {
+        if (id != leader) EXPECT_EQ(cluster.node(id).leader_id(), initial_leader);
+    }
 
-    cluster.stop_node(1);
-    // Node 2 has the next timeout (150 ms); node 3 must not start a competing
-    // round in the same scheduler step (its timeout is 200 ms).
-    cluster.tick(150ms);
+    cluster.stop_node(leader);
+    const auto replacement = wait_for_leader(cluster);
 
-    ASSERT_EQ(cluster.node(2).role(), NodeRole::Leader);
-    EXPECT_EQ(cluster.node(2).current_term(), 2U);
-    EXPECT_EQ(cluster.node(3).current_term(), 2U);
-    EXPECT_EQ(cluster.node(3).leader_id(), std::optional<NodeId>{2});
+    ASSERT_TRUE(replacement.has_value());
+    EXPECT_NE(replacement, initial_leader);
+    EXPECT_EQ(cluster.node(replacement.value()).role(), NodeRole::Leader);
+}
+
+TEST(NetworkCluster, BlockedMinorityCannotReplaceLeaderWithMajority) {
+    using namespace std::chrono_literals;
+    RaftCluster cluster(5);
+
+    const auto elected_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(elected_leader.has_value());
+    const auto minority = choose_minority(elected_leader.value(), 5);
+
+    for (const auto isolated : minority) {
+        for (NodeId id = 1; id <= 5; ++id) {
+            if (id != isolated && std::find(minority.begin(), minority.end(), id) == minority.end()) {
+                cluster.set_link_blocked(isolated, id, true);
+                cluster.set_link_blocked(id, isolated, true);
+            }
+        }
+    }
+
+    // One heartbeat interval is enough to prove that the majority keeps the
+    // leader alive without allowing the isolated pair to start another round.
+    cluster.tick(50ms);
+
+    EXPECT_EQ(cluster.node(elected_leader.value()).role(), NodeRole::Leader);
+}
+
+TEST(NetworkCluster, IsolatedMinorityCannotCompleteElectionWithoutQuorum) {
+    using namespace std::chrono_literals;
+    RaftCluster cluster(5);
+
+    const auto elected_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(elected_leader.has_value());
+    const auto minority = choose_minority(elected_leader.value(), 5);
+
+    for (const auto isolated : minority) {
+        for (NodeId id = 1; id <= 5; ++id) {
+            if (id != isolated && std::find(minority.begin(), minority.end(), id) == minority.end()) {
+                cluster.set_link_blocked(isolated, id, true);
+                cluster.set_link_blocked(id, isolated, true);
+            }
+        }
+    }
+
+    cluster.tick(500ms);
+
+    EXPECT_NE(cluster.node(minority[0]).role(), NodeRole::Leader);
+    EXPECT_NE(cluster.node(minority[1]).role(), NodeRole::Leader);
+}
+
+TEST(NetworkCluster, DelayedLinkStillAllowsHeartbeatWhenDelayFitsTimeout) {
+    using namespace std::chrono_literals;
+    RaftCluster cluster(3);
+
+    const auto elected_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(elected_leader.has_value());
+    const NodeId follower = elected_leader.value() == 1 ? 2 : 1;
+    cluster.set_link_delay(elected_leader.value(), follower, 5ms);
+    cluster.set_link_delay(follower, elected_leader.value(), 5ms);
+
+    cluster.tick(50ms);
+
+    EXPECT_EQ(cluster.node(follower).leader_id(), elected_leader);
+    EXPECT_EQ(cluster.node(elected_leader.value()).role(), NodeRole::Leader);
+}
+
+TEST(NetworkCluster, RestoringPartitionLetsTheIsolatedNodeReceiveHeartbeats) {
+    using namespace std::chrono_literals;
+    RaftCluster cluster(5);
+
+    const auto elected_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(elected_leader.has_value());
+    const auto minority = choose_minority(elected_leader.value(), 5);
+    for (const auto isolated : minority) {
+        for (NodeId id = 1; id <= 5; ++id) {
+            if (id != isolated && std::find(minority.begin(), minority.end(), id) == minority.end()) {
+                cluster.set_link_blocked(isolated, id, true);
+                cluster.set_link_blocked(id, isolated, true);
+            }
+        }
+    }
+
+    cluster.tick(500ms);
+    for (const auto isolated : minority) {
+        for (NodeId id = 1; id <= 5; ++id) {
+            if (id != isolated && std::find(minority.begin(), minority.end(), id) == minority.end()) {
+                cluster.set_link_blocked(isolated, id, false);
+                cluster.set_link_blocked(id, isolated, false);
+            }
+        }
+    }
+
+    const auto recovered_leader = wait_for_leader(cluster);
+    ASSERT_TRUE(recovered_leader.has_value());
+    // Let the current leader send a heartbeat over the restored links.
+    cluster.tick(50ms);
+
+    EXPECT_EQ(cluster.node(recovered_leader.value()).role(), NodeRole::Leader);
+    for (const auto isolated : minority) {
+        EXPECT_EQ(cluster.node(isolated).leader_id(), recovered_leader);
+        EXPECT_EQ(cluster.node(isolated).role(), NodeRole::Follower);
+    }
 }

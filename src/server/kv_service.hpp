@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <mutex>
 
 namespace raftkv {
 
@@ -37,16 +38,18 @@ class KvService {
 public:
     KvService(RaftNode& raft, Transport& transport, Storage& storage);
 
-    WriteResult put(std::string key, std::string value);
-    WriteResult erase(std::string key);
-    WriteResult compare_and_set(std::string key, std::string expected_value, std::string new_value);
-    WriteResult commit_transaction(std::vector<TransactionOperation> operations);
+    WriteResult put(std::string key, std::string value, RequestIdentity identity = {});
+    WriteResult erase(std::string key, RequestIdentity identity = {});
+    WriteResult compare_and_set(std::string key, std::string expected_value, std::string new_value,
+                                RequestIdentity identity = {});
+    WriteResult commit_transaction(std::vector<TransactionOperation> operations, RequestIdentity identity = {});
     ReadResult get(const std::string& key);
 
 private:
     RaftNode& raft_;
     Transport& transport_;
     Storage& storage_;
+    mutable std::mutex mutex_;
 };
 
 } // namespace raftkv

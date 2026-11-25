@@ -165,3 +165,87 @@ TEST(KvService, CompareAndSetIsRejectedByFollower) {
 
     EXPECT_EQ(service.compare_and_set("key", "old", "new").error, ServiceError::NotLeader);
 }
+
+TEST(KvService, RepeatedPutWithSameRequestIdentityReturnsOriginalResult) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+    const RequestIdentity identity{"client-a", "request-1"};
+
+    const auto first = service.put("key", "value", identity);
+    const auto second = service.put("key", "different", identity);
+
+    ASSERT_TRUE(first.ok());
+    EXPECT_TRUE(second.ok());
+    EXPECT_EQ(second.index, first.index);
+    EXPECT_EQ(raft.last_log_index(), 1U);
+    EXPECT_EQ(storage.get("key").value(), "value");
+}
+
+TEST(KvService, RetryBeforeCommitReusesExistingLogEntry) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    FailedTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+    const RequestIdentity identity{"client-a", "pending-1"};
+
+    const auto first = service.put("key", "value", identity);
+    const auto retry = service.put("key", "value", identity);
+
+    EXPECT_EQ(first.error, ServiceError::NotCommitted);
+    EXPECT_EQ(retry.error, ServiceError::NotCommitted);
+    EXPECT_EQ(first.index, 1U);
+    EXPECT_EQ(retry.index, first.index);
+    EXPECT_EQ(raft.last_log_index(), 1U);
+    EXPECT_FALSE(storage.contains("key"));
+}
+
+TEST(KvService, RepeatedCasReturnsOriginalSuccessAfterValueChanges) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    storage.put("key", "old");
+    KvService service(raft, transport, storage);
+    const RequestIdentity identity{"client-a", "cas-1"};
+
+    const auto first = service.compare_and_set("key", "old", "new", identity);
+    const auto other = service.put("key", "after", {"client-a", "put-2"});
+    const auto retry = service.compare_and_set("key", "old", "new-again", identity);
+
+    ASSERT_TRUE(first.ok());
+    ASSERT_TRUE(other.ok());
+    EXPECT_TRUE(retry.ok());
+    EXPECT_EQ(retry.index, first.index);
+    EXPECT_EQ(storage.get("key").value(), "after");
+}
+
+TEST(KvService, RepeatedTransactionCommitDoesNotApplyTwice) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+    const RequestIdentity identity{"client-a", "transaction-1"};
+    const std::vector<TransactionOperation> operations{{CommandType::Put, "key", "value", ""}};
+
+    const auto first = service.commit_transaction(operations, identity);
+    const auto second = service.commit_transaction(operations, identity);
+
+    ASSERT_TRUE(first.ok());
+    EXPECT_TRUE(second.ok());
+    EXPECT_EQ(second.index, first.index);
+    EXPECT_EQ(raft.last_log_index(), 1U);
+    EXPECT_EQ(storage.get("key").value(), "value");
+}

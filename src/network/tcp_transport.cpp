@@ -121,7 +121,9 @@ std::vector<std::uint8_t> encode_append_entries(const AppendEntriesRequest& requ
         payload.push_back(static_cast<std::uint8_t>(entry.command.type));
         append_string(payload, entry.command.key);
         append_string(payload, entry.command.value);
-        append_string(payload, entry.command.expected_value);
+    append_string(payload, entry.command.expected_value);
+        append_string(payload, entry.command.request_identity.client_id);
+        append_string(payload, entry.command.request_identity.request_id);
         append_u32(payload, static_cast<std::uint32_t>(entry.command.transaction_operations.size()));
         for (const auto& operation : entry.command.transaction_operations) {
             payload.push_back(static_cast<std::uint8_t>(operation.type));
@@ -246,7 +248,32 @@ void TcpTransport::set_peer_endpoint(NodeId peer, TcpEndpoint endpoint) {
     peers_[peer] = std::move(endpoint);
 }
 
+void TcpTransport::set_link_blocked(NodeId peer, bool blocked) {
+    std::lock_guard lock(link_faults_mutex_);
+    link_faults_[peer].blocked = blocked;
+}
+
+void TcpTransport::set_link_delay(NodeId peer, std::chrono::milliseconds delay) {
+    if (delay < std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument("link delay cannot be negative");
+    }
+    std::lock_guard lock(link_faults_mutex_);
+    link_faults_[peer].delay = delay;
+}
+
+void TcpTransport::apply_link_fault(NodeId peer) const {
+    LinkFault fault;
+    {
+        std::lock_guard lock(link_faults_mutex_);
+        const auto found = link_faults_.find(peer);
+        if (found != link_faults_.end()) fault = found->second;
+    }
+    if (fault.blocked) throw TransportError("link blocked by test fault");
+    if (fault.delay > std::chrono::milliseconds::zero()) std::this_thread::sleep_for(fault.delay);
+}
+
 RequestVoteResponse TcpTransport::send_request_vote(NodeId target, const RequestVoteRequest& value) {
+    apply_link_fault(target);
     const auto peer = peers_.find(target);
     if (peer == peers_.end()) throw TransportError("unknown peer");
     UniqueSocket socket_fd(::socket(AF_INET, SOCK_STREAM, 0));
@@ -265,6 +292,7 @@ RequestVoteResponse TcpTransport::send_request_vote(NodeId target, const Request
 }
 
 AppendEntriesResponse TcpTransport::send_append_entries(NodeId target, const AppendEntriesRequest& value) {
+    apply_link_fault(target);
     const auto peer = peers_.find(target);
     if (peer == peers_.end()) throw TransportError("unknown peer");
     UniqueSocket socket_fd(::socket(AF_INET, SOCK_STREAM, 0));
@@ -316,8 +344,9 @@ void TcpTransport::accept_loop() {
                             .type = static_cast<CommandType>(payload.at(offset++)),
                             .key = read_string(payload, offset),
                             .value = read_string(payload, offset),
-                    .expected_value = read_string(payload, offset),
-                    .transaction_operations = {}}});
+                             .expected_value = read_string(payload, offset),
+                             .transaction_operations = {},
+                             .request_identity = {read_string(payload, offset), read_string(payload, offset)}}});
                     const auto operation_count = read_u32(payload, offset);
                     if (operation_count > 10000) throw TransportError("too many transaction operations");
                     request.entries.back().command.transaction_operations.reserve(operation_count);

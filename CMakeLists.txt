@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(raft_kv_store VERSION 0.1.0 LANGUAGES CXX)
 
+option(RAFTKV_ENABLE_TSAN "Build with ThreadSanitizer" OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -23,6 +25,10 @@ add_library(raft_core
 target_include_directories(raft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(raft_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(raft_core PUBLIC Threads::Threads)
+if(RAFTKV_ENABLE_TSAN)
+    target_compile_options(raft_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(raft_core PUBLIC -fsanitize=thread)
+endif()
 
 add_executable(raft_node
     src/server/main.cpp
@@ -55,6 +61,7 @@ target_link_libraries(raft_unit_tests PRIVATE raft_core GTest::gtest_main)
 
 add_executable(raft_cluster_tests
     tests/cluster/leader_election_test.cpp
+    tests/cluster/concurrent_stress_test.cpp
 )
 target_link_libraries(raft_cluster_tests PRIVATE raft_core GTest::gtest_main)
 

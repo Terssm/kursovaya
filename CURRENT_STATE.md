@@ -1,6 +1,6 @@
 # CURRENT_STATE.md
 
-Последнее обновление: 2026-11-24
+Последнее обновление: 2026-11-25
 
 ---
 
@@ -16,6 +16,8 @@ deployment пока не реализован.
 - Состояния `Follower`, `Candidate`, `Leader`, term transitions и election timer.
 - `RequestVote`, подсчёт majority и автоматический deterministic scheduler через
   `RaftCluster::tick()`.
+- `RaftCluster` использует случайные election timeout в общем диапазоне
+  150-300 ms; cluster-тесты ищут любого избранного лидера, а не фиксированный ID.
 - POSIX TCP transport с timeout, connection handling и бинарным framing.
 - Heartbeat и `AppendEntries` с entries через TCP.
 - In-memory Raft log, `prev_log_index`, `prev_log_term`, conflict resolution.
@@ -70,6 +72,7 @@ deployment пока не реализован.
 ## Тесты
 
 - CTest обнаруживает и успешно запускает 78 unit- и cluster-тестов.
+- CTest обнаруживает и успешно запускает 84 unit- и cluster-теста.
 - Проверены election, heartbeat, log replication, commit, KV apply, CAS,
   transactions, client discovery/retry и persistence/restart.
 - Runtime smoke-тест запускает отдельный процесс на loopback, проверяет bind и
@@ -98,25 +101,63 @@ deployment пока не реализован.
 - Docker Engine используется через context `default`; Compose окружение успешно
   запускалось после переключения с недоступного `desktop-linux` context.
 - `git diff --check` проходит.
+- Тестовый `TcpTransport` fault-injection слой моделирует задержку и блокировку
+  исходящих links; проверены partition с сохранением majority, minority без
+  quorum, восстановление links и delayed heartbeat.
+- `KvService` сериализует конкурентные операции одного узла через mutex;
+  проверены конкурентные PUT и CAS, при котором ровно один клиент выигрывает.
+- HTTP `/status` теперь содержит `leader_id`, а service errors с известным
+  лидером возвращают `X-Raft-Leader`; `HttpClient` обновляет leader hint из
+  этого заголовка.
+- Добавлен `scripts/run_docker_client_demo.sh`: автоматические PUT/GET/CAS,
+  серия из 20 PUT, измерение latency/throughput и проверка failover.
+- Добавлен regression-тест reconciliation конфликтующего persisted log suffix.
+- Реализованы `client_id`/`request_id` для write-команд: HTTP client отправляет
+  их заголовками, Raft log и persistence сохраняют их, а committed state machine
+  deduplicates повторную `PUT`, CAS или transaction commit и возвращает исходный
+  результат.
+- Добавлены длительные in-process concurrent stress-тесты: 1200 параллельных
+  PUT/GET и 400 параллельных CAS с повтором каждого request identity.
+- Добавлен и проверен `scripts/run_docker_stress_demo.sh`: 8 параллельных
+  workers выполнили 200 HTTP PUT через отдельный Docker runtime leader;
+  проверенный запуск показал 51 ops/s и успешную проверку всех значений.
+- Добавлен и проверен `scripts/run_docker_partition_demo.sh`: два Docker-узла
+  отключаются от Compose network, majority продолжает запись, minority не
+  получает quorum, затем узлы reconnect-ятся с service alias и догоняют log.
+- Добавлены `docker-compose.delay.yml` и `scripts/run_docker_delay_demo.sh`;
+  все пять runtime-узлов получают 25 ms delay на исходящие Raft RPC, после чего
+  проверяются election, delayed PUT и GET.
+- Добавлен CMake option `RAFTKV_ENABLE_TSAN`. Сборка TSAN запускается, но в
+  текущем окружении runtime завершается с `unexpected memory mapping` во время
+  GoogleTest discovery; это ограничение среды, а не найденная race в коде.
 
 ## Ограничения
 
 - HTTP API, внешний `HttpClient` и transaction endpoints первого подэтапа
   реализованы; полноценный HTTP leader redirect пока не добавлен.
 - Transaction operation list хранится на клиенте до commit и может быть повторно
-  отправлена новому лидеру; request-id deduplication пока отсутствует.
+  отправлена новому лидеру; Request ID защищает уже применённый commit от
+  повторного изменения state machine.
+- Если retry приходит пока исходная entry ещё uncommitted, может временно
+  появиться вторая log entry с тем же identity; это исправлено: `KvService`
+  повторно использует существующую entry и возвращает её pending/committed
+  результат.
 - Cluster harness и process demos проверены на 3- и 5-узловых сценариях.
 - Catch-up проверен для последовательности committed `Put` entries; reconciliation
-  конфликтующих persisted suffixes и полноценный внешний client workflow ещё не
-  оформлены.
+  конфликтующих persisted suffixes теперь проверен unit-тестом; полноценный
+  внешний client workflow остаётся учебным Docker demo.
 - 5-node demo пока не проверяет клиентские `PUT`/`GET` через HTTP; 3-node HTTP
   failover и CAS проверены отдельно.
 - Persistence является учебным snapshot, а не WAL: fsync policy и compaction
   отсутствуют.
 - In-process `ClientOptions::timeout` ограничивает время между попытками, но не
   может прервать уже выполняющийся синхронный `KvService`/TCP-вызов.
-- Concurrent client stress tests, network partition tests и performance tests
-  ещё не закрыты.
+ - Concurrent client stress tests, network partition tests и performance tests
+  частично закрыты: базовые concurrent PUT/CAS и deterministic partition/delay
+  тесты добавлены; in-process stress-тесты закрыты, а process-level client
+  stress и network-partition тесты для отдельных runtime-процессов частично
+  закрыты Docker-сценариями; TSAN-конфигурация добавлена, но её запуск
+  ограничен ошибкой runtime в текущей среде.
 - Dashboard backend и React + TypeScript frontend реализованы.
 - Frontend показывает cluster health, leader, term, commit index, node roles,
   log replication progress, connection state и request/error metrics.
@@ -136,8 +177,7 @@ deployment пока не реализован.
 
 # 2. Следующая сессия
 
-1. Добавить network partition/delay и concurrent client tests.
-2. Оформить README, теоретическую и проектную части курсовой.
+1. Оформить README, теоретическую и проектную части курсовой.
 
 ---
 

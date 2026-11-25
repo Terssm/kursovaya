@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
+#include <string>
 
 namespace raftkv {
 
@@ -19,7 +20,7 @@ RaftNode::RaftNode(
       election_timeout_max_(election_timeout_max),
       heartbeat_interval_(heartbeat_interval),
       persistence_(persistence),
-      random_engine_(id) {
+      random_engine_(std::random_device{}()) {
     if (election_timeout_min_ > election_timeout_max_) {
         std::swap(election_timeout_min_, election_timeout_max_);
     }
@@ -54,6 +55,21 @@ const std::vector<LogEntry>& RaftNode::applied_entries() const noexcept { return
 std::optional<bool> RaftNode::apply_result(LogIndex index) const {
     const auto result = apply_results_.find(index);
     return result == apply_results_.end() ? std::nullopt : std::optional{result->second};
+}
+std::optional<std::pair<LogIndex, bool>> RaftNode::applied_request_result(const RequestIdentity& identity) const {
+    if (!identity.valid()) return std::nullopt;
+    const auto result = applied_request_results_.find(request_key(identity));
+    return result == applied_request_results_.end() ? std::nullopt : std::optional{result->second};
+}
+std::optional<LogEntry> RaftNode::request_entry(const RequestIdentity& identity) const {
+    if (!identity.valid()) return std::nullopt;
+    for (const auto& entry : log_) {
+        if (entry.command.request_identity.client_id == identity.client_id &&
+            entry.command.request_identity.request_id == identity.request_id) {
+            return entry;
+        }
+    }
+    return std::nullopt;
 }
 void RaftNode::attach_state_machine(StateMachine& state_machine) noexcept {
     state_machine_ = &state_machine;
@@ -395,11 +411,25 @@ void RaftNode::advance_commit_index() {
 void RaftNode::apply_committed_entries() {
     while (last_applied_ < commit_index_) {
         const auto& entry = log_[last_applied_];
-        const auto result = state_machine_ == nullptr ? ApplyResult{} : state_machine_->apply(entry);
+        ApplyResult result{};
+        const auto identity_key = request_key(entry.command.request_identity);
+        const auto previous = identity_key.empty() ? applied_request_results_.end() :
+            applied_request_results_.find(identity_key);
+        if (previous != applied_request_results_.end()) {
+            result.success = previous->second.second;
+        } else {
+            result = state_machine_ == nullptr ? ApplyResult{} : state_machine_->apply(entry);
+            if (!identity_key.empty()) applied_request_results_[identity_key] = {entry.index, result.success};
+        }
         apply_results_[entry.index] = result.success;
         applied_entries_.push_back(entry);
         ++last_applied_;
     }
+}
+
+std::string RaftNode::request_key(const RequestIdentity& identity) {
+    if (!identity.valid()) return {};
+    return identity.client_id + '\n' + identity.request_id;
 }
 
 } // namespace raftkv

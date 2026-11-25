@@ -25,7 +25,7 @@ TEST(RaftPersistence, SavesAndLoadsTermVoteCommitAndLog) {
         .current_term = 7,
         .voted_for = 3,
         .commit_index = 1,
-        .log = {{4, 1, {CommandType::Put, "key", "value", {}, {}}}}};
+        .log = {{4, 1, {CommandType::Put, "key", "value", {}, {}, {"client", "request"}}}}};
 
     persistence.save(state);
     const auto loaded = persistence.load();
@@ -35,6 +35,8 @@ TEST(RaftPersistence, SavesAndLoadsTermVoteCommitAndLog) {
     EXPECT_EQ(loaded.commit_index, 1U);
     ASSERT_EQ(loaded.log.size(), 1U);
     EXPECT_EQ(loaded.log[0].command.value, "value");
+    EXPECT_EQ(loaded.log[0].command.request_identity.client_id, "client");
+    EXPECT_EQ(loaded.log[0].command.request_identity.request_id, "request");
     std::filesystem::remove(path);
 }
 

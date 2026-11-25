@@ -17,8 +17,8 @@ RaftCluster::RaftCluster(std::size_t node_count) {
         members_.push_back(Member{
             .id = id,
             .node = std::make_unique<RaftNode>(id, std::move(peers),
-                                                std::chrono::milliseconds{100 + index * 50},
-                                                std::chrono::milliseconds{100 + index * 50},
+                                                std::chrono::milliseconds{150},
+                                                std::chrono::milliseconds{300},
                                                 std::chrono::milliseconds{50}),
             .transport = std::make_unique<TcpTransport>(
                 id, TcpEndpoint{"127.0.0.1", 0}, std::map<NodeId, TcpEndpoint>{})});
@@ -69,6 +69,23 @@ void RaftCluster::stop_node(NodeId id) {
     if (!member_value.active) return;
     member_value.active = false;
     member_value.transport->stop();
+}
+
+void RaftCluster::set_link_blocked(NodeId from, NodeId to, bool blocked) {
+    member(from).transport->set_link_blocked(to, blocked);
+}
+
+void RaftCluster::set_link_delay(NodeId from, NodeId to, std::chrono::milliseconds delay) {
+    member(from).transport->set_link_delay(to, delay);
+}
+
+std::optional<NodeId> RaftCluster::leader_id() const {
+    for (const auto& member_value : members_) {
+        if (member_value.active && member_value.node->role() == NodeRole::Leader) {
+            return member_value.id;
+        }
+    }
+    return std::nullopt;
 }
 
 RaftNode& RaftCluster::node(NodeId id) { return *member(id).node; }

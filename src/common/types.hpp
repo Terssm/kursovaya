@@ -10,6 +10,13 @@ using NodeId = std::uint32_t;
 using Term = std::uint64_t;
 using LogIndex = std::uint64_t;
 
+struct RequestIdentity {
+    std::string client_id;
+    std::string request_id;
+
+    bool valid() const noexcept { return !client_id.empty() && !request_id.empty(); }
+};
+
 enum class NodeRole { Follower, Candidate, Leader };
 enum class CommandType { Put, Delete, CompareAndSet, TransactionCommit };
 
@@ -26,6 +33,7 @@ struct Command {
     std::string value;
     std::string expected_value;
     std::vector<TransactionOperation> transaction_operations;
+    RequestIdentity request_identity{};
 };
 
 struct LogEntry {

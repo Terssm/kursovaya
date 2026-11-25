@@ -1,0 +1,16 @@
+services:
+  node1:
+    environment:
+      RAFTKV_PEER_DELAY_MS: "25"
+  node2:
+    environment:
+      RAFTKV_PEER_DELAY_MS: "25"
+  node3:
+    environment:
+      RAFTKV_PEER_DELAY_MS: "25"
+  node4:
+    environment:
+      RAFTKV_PEER_DELAY_MS: "25"
+  node5:
+    environment:
+      RAFTKV_PEER_DELAY_MS: "25"

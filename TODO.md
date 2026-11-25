@@ -621,10 +621,10 @@ Cluster recovers
 - [x] Node process restart/recovery smoke test
 - [x] Persistence validation regression tests
 - [x] Transaction read-set regression test
-- [ ] Network delay
-- [ ] Network partition
-- [ ] Concurrent requests
-- [ ] CAS concurrency
+- [x] Network delay (управляемая задержка исходящих test links)
+- [x] Network partition (test links, majority/minority/recovery сценарии)
+- [x] Concurrent requests (конкурентные PUT через независимые Client)
+- [x] CAS concurrency (ровно один победитель при одинаковом expected value)
 - [x] Transaction conflicts
 - [x] Client retry
 
@@ -690,9 +690,28 @@ Cluster recovers
 
 Приоритет следующей разработки:
 
-1. Добавить network partition/delay и concurrent client tests
-2. Добавить scripted Docker client demo и performance measurements
-3. README, проектная документация и подготовка к защите
+1. Небольшие улучшения перед stress-тестами завершены:
+   - [x] структурированный leader hint/redirect во внешнем HTTP API;
+   - [x] scripted Docker client demo с PUT/GET/CAS и failover;
+   - [x] тест reconciliation конфликтующего persisted log suffix;
+   - [x] базовые latency/throughput/recovery measurements.
+2. Реализовать request ID и безопасный retry для записей:
+   - [x] определить формат client/request ID;
+   - [x] добавить deduplication уже обработанных committed команд;
+   - [x] сохранить результат повторно полученного запроса;
+   - [x] проверить PUT, CAS и transaction commit после retry;
+   - [x] не добавлять вторую log entry, если исходная команда ещё uncommitted.
+3. Длительные concurrent stress-тесты добавлены для in-process service и
+   process-level Docker client; process-level network partition реализован,
+   process-level network delay реализован.
+4. ThreadSanitizer-конфигурация добавлена; запуск в текущем окружении
+   блокируется ошибкой runtime `unexpected memory mapping`, не связанной с
+   тестируемым кодом.
+5. README, проектная документация и подготовка к защите
+
+Сознательно отложено за пределы ближайшего этапа: полноценный WAL вместо
+snapshot, сложная отмена уже выполняющегося синхронного вызова, production-grade
+connection pool и полноценный network emulator.
 
 3-node runtime smoke-сценарий реализован в `scripts/run_three_nodes.sh`: он
 запускает три отдельных `raft_node`, проверяет выбор лидера и останавливает

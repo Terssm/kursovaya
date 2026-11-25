@@ -199,6 +199,22 @@ int service_status(raftkv::ServiceError error) {
     return 500;
 }
 
+raftkv::RequestIdentity request_identity(const raftkv::HttpRequest& request) {
+    const auto client = request.headers.find("x-client-id");
+    const auto request_id = request.headers.find("x-request-id");
+    if (client == request.headers.end() || request_id == request.headers.end()) return {};
+    return {.client_id = client->second, .request_id = request_id->second};
+}
+
+raftkv::HttpResponse service_response(const raftkv::RaftNode& node, raftkv::ServiceError error,
+                                      const std::string& body) {
+    auto response = json_response(service_status(error), body);
+    if (response.status == 503 && node.leader_id().has_value()) {
+        response.headers["X-Raft-Leader"] = std::to_string(node.leader_id().value());
+    }
+    return response;
+}
+
 
 } // namespace
 
@@ -228,6 +244,17 @@ int main(int argc, char* argv[]) {
 
         raftkv::TcpTransport transport(configuration.id, configuration.endpoint,
                                        configuration.peer_endpoints);
+        if (const char* delay_value = std::getenv("RAFTKV_PEER_DELAY_MS"); delay_value != nullptr) {
+            std::size_t parsed = 0;
+            const auto delay = std::stoll(delay_value, &parsed);
+            if (parsed != std::string(delay_value).size() || delay < 0) {
+                throw std::invalid_argument("RAFTKV_PEER_DELAY_MS must be a non-negative integer");
+            }
+            for (const auto& [peer_id, endpoint] : configuration.peer_endpoints) {
+                static_cast<void>(endpoint);
+                transport.set_link_delay(peer_id, std::chrono::milliseconds{delay});
+            }
+        }
         std::timed_mutex node_mutex;
         transport.set_request_vote_handler([&](const auto& request) {
             std::unique_lock lock(node_mutex, std::defer_lock);
@@ -263,6 +290,10 @@ int main(int argc, char* argv[]) {
                         body << "{\"node_id\":" << node.id()
                              << ",\"term\":" << node.current_term()
                              << ",\"role\":\"" << role_name(node.role()) << "\""
+                             << ",\"leader_id\":";
+                        if (node.leader_id().has_value()) body << node.leader_id().value();
+                        else body << "null";
+                        body
                              << ",\"commit_index\":" << node.commit_index()
                              << ",\"last_applied\":" << node.last_applied()
                              << ",\"last_log_index\":" << node.last_log_index() << '}';
@@ -271,9 +302,9 @@ int main(int argc, char* argv[]) {
                     if (request.target == "/transactions/commit" && request.method == "POST") {
                         const auto operations = transaction_operations_field(request.body);
                         if (!operations.has_value()) return json_response(400, "{\"error\":\"operations_required\"}");
-                        const auto result = service.commit_transaction(operations.value());
+                        const auto result = service.commit_transaction(operations.value(), request_identity(request));
                         if (result.error == raftkv::ServiceError::Conflict) return json_response(409, "{\"error\":\"conflict\"}");
-                        return json_response(service_status(result.error),
+                        return service_response(node, result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"transaction_commit_failed\"}");
                     }
@@ -290,7 +321,7 @@ int main(int argc, char* argv[]) {
                     if (request.method == "GET") {
                         const auto result = service.get(key);
                         if (!result.ok()) {
-                            return json_response(service_status(result.error), "{\"error\":\"service_unavailable\"}");
+                            return service_response(node, result.error, "{\"error\":\"service_unavailable\"}");
                         }
                         if (!result.value.has_value()) return json_response(404, "{\"error\":\"key_not_found\"}");
                         return json_response(200, "{\"key\":\"" + json_escape(key) +
@@ -299,14 +330,14 @@ int main(int argc, char* argv[]) {
                     if (request.method == "PUT") {
                         const auto value = json_string_field(request.body, "value");
                         if (!value.has_value()) return json_response(400, "{\"error\":\"value_required\"}");
-                        const auto result = service.put(key, value.value());
-                        return json_response(service_status(result.error),
+                        const auto result = service.put(key, value.value(), request_identity(request));
+                        return service_response(node, result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"write_failed\"}");
                     }
                     if (request.method == "DELETE") {
-                        const auto result = service.erase(key);
-                        return json_response(service_status(result.error),
+                        const auto result = service.erase(key, request_identity(request));
+                        return service_response(node, result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"delete_failed\"}");
                     }
@@ -316,11 +347,11 @@ int main(int argc, char* argv[]) {
                         if (!expected.has_value() || !value.has_value()) {
                             return json_response(400, "{\"error\":\"expected_and_value_required\"}");
                         }
-                        const auto result = service.compare_and_set(key, expected.value(), value.value());
+                        const auto result = service.compare_and_set(key, expected.value(), value.value(), request_identity(request));
                         if (result.error == raftkv::ServiceError::Conflict) {
                             return json_response(409, "{\"error\":\"conflict\"}");
                         }
-                        return json_response(service_status(result.error),
+                        return service_response(node, result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"cas_failed\"}");
                     }

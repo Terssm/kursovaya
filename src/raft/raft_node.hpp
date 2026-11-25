@@ -38,6 +38,8 @@ public:
     const std::vector<LogEntry>& log() const noexcept;
     const std::vector<LogEntry>& applied_entries() const noexcept;
     std::optional<bool> apply_result(LogIndex index) const;
+    std::optional<std::pair<LogIndex, bool>> applied_request_result(const RequestIdentity& identity) const;
+    std::optional<LogEntry> request_entry(const RequestIdentity& identity) const;
     void attach_state_machine(StateMachine& state_machine) noexcept;
     void save_state() const;
 
@@ -75,6 +77,7 @@ private:
     std::vector<LogEntry> log_;
     std::vector<LogEntry> applied_entries_;
     std::unordered_map<LogIndex, bool> apply_results_;
+    std::unordered_map<std::string, std::pair<LogIndex, bool>> applied_request_results_;
     StateMachine* state_machine_{nullptr};
     LogIndex last_applied_{0};
     std::unordered_map<NodeId, LogIndex> next_index_;
@@ -93,6 +96,7 @@ private:
     void advance_commit_index();
     void apply_committed_entries();
     void persist_state() const;
+    static std::string request_key(const RequestIdentity& identity);
 };
 
 } // namespace raftkv
