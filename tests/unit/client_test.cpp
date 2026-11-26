@@ -159,3 +159,23 @@ TEST(Client, ConcurrentWritesAreSerializedByService) {
     EXPECT_EQ(successes.load(), client_count);
     EXPECT_EQ(storage.size(), static_cast<std::size_t>(client_count));
 }
+
+TEST(Client, IndependentClientsDoNotCollideIdentities) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+    Client first({1}, {{1, &service}});
+    Client second({1}, {{1, &service}});
+
+    const auto first_result = first.put("first", "one");
+    const auto second_result = second.put("second", "two");
+
+    ASSERT_TRUE(first_result.ok());
+    ASSERT_TRUE(second_result.ok());
+    EXPECT_EQ(storage.get("first"), std::optional<std::string>{"one"});
+    EXPECT_EQ(storage.get("second"), std::optional<std::string>{"two"});
+}

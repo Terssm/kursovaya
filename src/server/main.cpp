@@ -5,6 +5,7 @@
 #include "server/kv_service.hpp"
 #include "storage/state_machine.hpp"
 #include "storage/storage.hpp"
+#include "serialization/json.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <vector>
+#include <cctype>
 #include <unordered_map>
 
 namespace {
@@ -140,48 +142,131 @@ Configuration parse_arguments(int argc, char* argv[]) {
 std::string json_escape(const std::string& value) {
     std::string escaped;
     for (const char character : value) {
-        if (character == '"' || character == '\\') escaped.push_back('\\');
-        if (character == '\n') escaped += "\\n";
-        else escaped.push_back(character);
+        switch (character) {
+        case '"': escaped += "\\\""; break;
+        case '\\': escaped += "\\\\"; break;
+        case '\b': escaped += "\\b"; break;
+        case '\f': escaped += "\\f"; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(character) < 0x20) {
+                constexpr char digits[] = "0123456789abcdef";
+                const auto byte = static_cast<unsigned char>(character);
+                escaped += "\\u00";
+                escaped.push_back(digits[byte >> 4]);
+                escaped.push_back(digits[byte & 0x0f]);
+            } else {
+                escaped.push_back(character);
+            }
+        }
     }
     return escaped;
 }
 
-std::optional<std::string> json_string_field(const std::string& body, const std::string& field) {
-    const auto marker = "\"" + field + "\"";
-    const auto marker_position = body.find(marker);
-    if (marker_position == std::string::npos) return std::nullopt;
-    const auto colon = body.find(':', marker_position + marker.size());
-    const auto opening_quote = body.find('"', colon == std::string::npos ? body.size() : colon + 1);
-    if (opening_quote == std::string::npos) return std::nullopt;
-    const auto closing_quote = body.find('"', opening_quote + 1);
-    if (closing_quote == std::string::npos) return std::nullopt;
-    return body.substr(opening_quote + 1, closing_quote - opening_quote - 1);
+std::optional<std::map<std::string, std::string>> json_string_object(const std::string& body) {
+    const auto parsed = raftkv::json::parse(body);
+    if (!parsed || !parsed->is_object()) return std::nullopt;
+    std::map<std::string, std::string> fields;
+    for (const auto& [key, value] : *parsed->object()) {
+        if (!value.is_string()) return std::nullopt;
+        fields.emplace(key, *value.string());
+    }
+    return fields;
 }
 
-std::optional<std::vector<raftkv::TransactionOperation>> transaction_operations_field(const std::string& body) {
-    const auto begin = body.find("\"operations\":[");
-    if (begin == std::string::npos) return std::nullopt;
-    const auto end = body.find(']', begin);
-    if (end == std::string::npos) return std::nullopt;
-    std::vector<raftkv::TransactionOperation> operations;
-    std::size_t position = begin;
-    while ((position = body.find('{', position + 1)) != std::string::npos && position < end) {
-        const auto object_end = body.find('}', position);
-        if (object_end == std::string::npos || object_end > end) return std::nullopt;
-        const auto object = body.substr(position, object_end - position + 1);
-        const auto type = json_string_field(object, "type");
-        const auto key = json_string_field(object, "key");
-        const auto expected = json_string_field(object, "expected");
-        if (!type.has_value() || !key.has_value() || !expected.has_value()) return std::nullopt;
-        const auto value = json_string_field(object, "value").value_or("");
-        operations.push_back({
-            .type = type.value() == "delete" ? raftkv::CommandType::Delete : raftkv::CommandType::Put,
-            .key = key.value(), .value = value, .expected_value = expected.value()});
-        position = object_end;
+struct CasJson {
+    std::string expected;
+    std::string value;
+    std::optional<bool> present;
+};
+
+std::optional<CasJson> parse_cas_json(const std::string& body) {
+    CasJson result;
+    const auto parsed = raftkv::json::parse(body);
+    if (!parsed || !parsed->is_object()) return std::nullopt;
+    const auto& object = *parsed->object();
+    const auto expected = object.find("expected");
+    const auto value = object.find("value");
+    if (expected == object.end() || value == object.end() || !expected->second.is_string() ||
+        !value->second.is_string()) return std::nullopt;
+    result.expected = *expected->second.string();
+    result.value = *value->second.string();
+    if (const auto present = object.find("present"); present != object.end()) {
+        if (!present->second.is_bool()) return std::nullopt;
+        result.present = *present->second.boolean();
     }
-    return operations;
+    if (object.size() != (result.present.has_value() ? 3U : 2U)) return std::nullopt;
+    return result;
 }
+
+struct TransactionJson {
+    std::vector<raftkv::TransactionOperation> operations;
+    std::vector<raftkv::TransactionOperation> read_set;
+};
+
+class TransactionParser {
+public:
+    explicit TransactionParser(const std::string& input) : input_(input) {}
+
+    std::optional<TransactionJson> parse() {
+        const auto parsed = raftkv::json::parse(input_);
+        if (!parsed || !parsed->is_object()) return std::nullopt;
+        const auto& root = *parsed->object();
+        const auto operations = root.find("operations");
+        if (operations == root.end() || !operations->second.is_array() || root.size() > 2 ||
+            (root.size() == 2 && root.find("read_set") == root.end())) return std::nullopt;
+        const auto read_set = root.find("read_set");
+        if (read_set != root.end() && !read_set->second.is_array()) return std::nullopt;
+
+        const auto parse_operation = [](const raftkv::json::Value& value,
+                                        bool read_only) -> std::optional<raftkv::TransactionOperation> {
+            if (!value.is_object()) return std::nullopt;
+            const auto& object = *value.object();
+            const auto type = object.find("type");
+            const auto key = object.find("key");
+            const auto expected = object.find("expected");
+            const auto present = object.find("present");
+            if (key == object.end() || expected == object.end() || present == object.end() ||
+                !key->second.is_string() || !expected->second.is_string() || !present->second.is_bool()) {
+                return std::nullopt;
+            }
+            if (read_only) {
+                if (type != object.end() || object.size() != 3) return std::nullopt;
+                return raftkv::TransactionOperation{CommandType::Put, *key->second.string(), {},
+                    *expected->second.string(), *present->second.boolean()};
+            }
+            if (type == object.end() || !type->second.is_string() ||
+                (*type->second.string() != "put" && *type->second.string() != "delete")) return std::nullopt;
+            const auto value_field = object.find("value");
+            const bool is_put = *type->second.string() == "put";
+            if ((is_put && (value_field == object.end() || !value_field->second.is_string())) ||
+                (!is_put && value_field != object.end()) || object.size() != (is_put ? 5U : 4U)) return std::nullopt;
+            return raftkv::TransactionOperation{is_put ? CommandType::Put : CommandType::Delete,
+                *key->second.string(), is_put ? *value_field->second.string() : "",
+                *expected->second.string(), *present->second.boolean()};
+        };
+
+        TransactionJson result;
+        for (const auto& item : *operations->second.array()) {
+            const auto parsed_operation = parse_operation(item, false);
+            if (!parsed_operation) return std::nullopt;
+            result.operations.push_back(*parsed_operation);
+        }
+        if (read_set != root.end()) {
+            for (const auto& item : *read_set->second.array()) {
+                const auto parsed_dependency = parse_operation(item, true);
+                if (!parsed_dependency) return std::nullopt;
+                result.read_set.push_back(*parsed_dependency);
+            }
+        }
+        return result;
+    }
+
+private:
+    const std::string& input_;
+};
 
 raftkv::HttpResponse json_response(int status, const std::string& body) {
     return {.status = status, .content_type = "application/json", .body = body};
@@ -195,6 +280,7 @@ int service_status(raftkv::ServiceError error) {
     case raftkv::ServiceError::NoQuorum:
     case raftkv::ServiceError::NotCommitted:
     case raftkv::ServiceError::Timeout: return 503;
+    case raftkv::ServiceError::InvalidRequest: return 400;
     }
     return 500;
 }
@@ -206,11 +292,39 @@ raftkv::RequestIdentity request_identity(const raftkv::HttpRequest& request) {
     return {.client_id = client->second, .request_id = request_id->second};
 }
 
-raftkv::HttpResponse service_response(const raftkv::RaftNode& node, raftkv::ServiceError error,
-                                      const std::string& body) {
+bool has_valid_request_identity(const raftkv::HttpRequest& request) {
+    const auto identity = request_identity(request);
+    return identity.valid();
+}
+
+std::optional<std::string> decode_path_segment(const std::string& value) {
+    std::string decoded;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        if (value[index] != '%') {
+            decoded.push_back(value[index]);
+            continue;
+        }
+        if (index + 2 >= value.size()) return std::nullopt;
+        const auto hex = [](char value) -> int {
+            if (value >= '0' && value <= '9') return value - '0';
+            if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+            return -1;
+        };
+        const int high = hex(value[index + 1]);
+        const int low = hex(value[index + 2]);
+        if (high < 0 || low < 0) return std::nullopt;
+        decoded.push_back(static_cast<char>((high << 4) | low));
+        index += 2;
+    }
+    return decoded;
+}
+
+raftkv::HttpResponse service_response(std::optional<raftkv::NodeId> leader_id,
+                                      raftkv::ServiceError error, const std::string& body) {
     auto response = json_response(service_status(error), body);
-    if (response.status == 503 && node.leader_id().has_value()) {
-        response.headers["X-Raft-Leader"] = std::to_string(node.leader_id().value());
+    if (response.status == 503 && leader_id.has_value()) {
+        response.headers["X-Raft-Leader"] = std::to_string(leader_id.value());
     }
     return response;
 }
@@ -242,6 +356,8 @@ int main(int argc, char* argv[]) {
         raftkv::KeyValueStateMachine state_machine(storage);
         node.attach_state_machine(state_machine);
 
+        std::mutex node_mutex;
+        std::atomic<raftkv::Term> advertised_term{node.current_term()};
         raftkv::TcpTransport transport(configuration.id, configuration.endpoint,
                                        configuration.peer_endpoints);
         if (const char* delay_value = std::getenv("RAFTKV_PEER_DELAY_MS"); delay_value != nullptr) {
@@ -255,37 +371,39 @@ int main(int argc, char* argv[]) {
                 transport.set_link_delay(peer_id, std::chrono::milliseconds{delay});
             }
         }
-        std::timed_mutex node_mutex;
         transport.set_request_vote_handler([&](const auto& request) {
-            std::unique_lock lock(node_mutex, std::defer_lock);
-            if (!lock.try_lock_for(std::chrono::milliseconds{10})) {
-                return raftkv::RequestVoteResponse{.term = 0, .vote_granted = false};
-            }
-            return node.handle_request_vote(request);
+            std::lock_guard lock(node_mutex);
+            const auto response = node.handle_request_vote(request);
+            advertised_term.store(node.current_term());
+            return response;
         });
         transport.set_append_entries_handler([&](const auto& request) {
-            std::unique_lock lock(node_mutex, std::defer_lock);
-            if (!lock.try_lock_for(std::chrono::milliseconds{10})) {
-                return raftkv::AppendEntriesResponse{.term = 0, .success = false};
-            }
-            return node.handle_append_entries(request);
+            std::lock_guard lock(node_mutex);
+            const auto response = node.handle_append_entries(request);
+            advertised_term.store(node.current_term());
+            return response;
         });
         transport.start();
 
-        raftkv::KvService service(node, transport, storage);
+        raftkv::KvService service(node, transport, storage, &node_mutex);
         std::unique_ptr<raftkv::HttpServer> http_server;
         if (configuration.http_endpoint.has_value()) {
             http_server = std::make_unique<raftkv::HttpServer>(
                 configuration.http_endpoint->host, configuration.http_endpoint->port,
                 [&](const raftkv::HttpRequest& request) {
-                    std::unique_lock lock(node_mutex, std::defer_lock);
-                    if (!lock.try_lock_for(std::chrono::milliseconds{1000})) {
-                        return json_response(503, "{\"error\":\"node_busy\"}");
-                    }
+                    const auto leader_hint = [&]() {
+                        std::lock_guard lock(node_mutex);
+                        return node.leader_id();
+                    };
                     if (request.target == "/health" && request.method == "GET") {
                         return json_response(200, "{\"status\":\"ok\"}");
                     }
+                    if (request.target == "/ready" && request.method == "GET") {
+                        return service.ready() ? json_response(200, "{\"ready\":true}")
+                                                : json_response(503, "{\"ready\":false}");
+                    }
                     if (request.target == "/status" && request.method == "GET") {
+                        std::lock_guard lock(node_mutex);
                         std::ostringstream body;
                         body << "{\"node_id\":" << node.id()
                              << ",\"term\":" << node.current_term()
@@ -300,11 +418,15 @@ int main(int argc, char* argv[]) {
                         return json_response(200, body.str());
                     }
                     if (request.target == "/transactions/commit" && request.method == "POST") {
-                        const auto operations = transaction_operations_field(request.body);
-                        if (!operations.has_value()) return json_response(400, "{\"error\":\"operations_required\"}");
-                        const auto result = service.commit_transaction(operations.value(), request_identity(request));
+                        if (!has_valid_request_identity(request)) {
+                            return json_response(400, "{\"error\":\"identity_required\"}");
+                        }
+                        const auto transaction = TransactionParser(request.body).parse();
+                        if (!transaction.has_value()) return json_response(400, "{\"error\":\"transaction_invalid\"}");
+                        const auto result = service.commit_transaction(transaction->operations,
+                            request_identity(request), transaction->read_set);
                         if (result.error == raftkv::ServiceError::Conflict) return json_response(409, "{\"error\":\"conflict\"}");
-                        return service_response(node, result.error,
+                         return service_response(leader_hint(), result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"transaction_commit_failed\"}");
                     }
@@ -312,46 +434,59 @@ int main(int argc, char* argv[]) {
                     if (request.target.rfind(prefix, 0) != 0 || request.target.size() == prefix.size()) {
                         return json_response(404, "{\"error\":\"not_found\"}");
                     }
-                    const auto route_key = request.target.substr(prefix.size());
+                    const auto encoded_route_key = request.target.substr(prefix.size());
                     const std::string cas_suffix = "/cas";
-                    const bool is_cas = route_key.size() > cas_suffix.size() &&
-                        route_key.ends_with(cas_suffix);
-                    const auto key = is_cas ? route_key.substr(0, route_key.size() - cas_suffix.size()) : route_key;
-                    if (key.empty()) return json_response(404, "{\"error\":\"not_found\"}");
+                    const bool is_cas = request.method == "POST" &&
+                        encoded_route_key.size() > cas_suffix.size() && encoded_route_key.ends_with(cas_suffix);
+                    const auto encoded_key = is_cas ? encoded_route_key.substr(0, encoded_route_key.size() - cas_suffix.size()) : encoded_route_key;
+                    const auto key_value = decode_path_segment(encoded_key);
+                    if (!key_value.has_value() || key_value->empty()) return json_response(404, "{\"error\":\"not_found\"}");
+                    const auto& key = key_value.value();
                     if (request.method == "GET") {
                         const auto result = service.get(key);
                         if (!result.ok()) {
-                            return service_response(node, result.error, "{\"error\":\"service_unavailable\"}");
+                             return service_response(leader_hint(), result.error, "{\"error\":\"service_unavailable\"}");
                         }
                         if (!result.value.has_value()) return json_response(404, "{\"error\":\"key_not_found\"}");
                         return json_response(200, "{\"key\":\"" + json_escape(key) +
                             "\",\"value\":\"" + json_escape(result.value.value()) + "\"}");
                     }
                     if (request.method == "PUT") {
-                        const auto value = json_string_field(request.body, "value");
-                        if (!value.has_value()) return json_response(400, "{\"error\":\"value_required\"}");
-                        const auto result = service.put(key, value.value(), request_identity(request));
-                        return service_response(node, result.error,
+                        if (!has_valid_request_identity(request)) {
+                            return json_response(400, "{\"error\":\"identity_required\"}");
+                        }
+                        const auto object = json_string_object(request.body);
+                        if (!object.has_value() || object->size() != 1 || !object->contains("value"))
+                            return json_response(400, "{\"error\":\"value_required\"}");
+                        const auto& value = object->at("value");
+                        const auto result = service.put(key, value, request_identity(request));
+                         return service_response(leader_hint(), result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"write_failed\"}");
                     }
                     if (request.method == "DELETE") {
+                        if (!has_valid_request_identity(request)) {
+                            return json_response(400, "{\"error\":\"identity_required\"}");
+                        }
                         const auto result = service.erase(key, request_identity(request));
-                        return service_response(node, result.error,
+                         return service_response(leader_hint(), result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"delete_failed\"}");
                     }
                     if (request.method == "POST" && is_cas) {
-                        const auto expected = json_string_field(request.body, "expected");
-                        const auto value = json_string_field(request.body, "value");
-                        if (!expected.has_value() || !value.has_value()) {
+                        if (!has_valid_request_identity(request)) {
+                            return json_response(400, "{\"error\":\"identity_required\"}");
+                        }
+                        const auto object = parse_cas_json(request.body);
+                        if (!object.has_value()) {
                             return json_response(400, "{\"error\":\"expected_and_value_required\"}");
                         }
-                        const auto result = service.compare_and_set(key, expected.value(), value.value(), request_identity(request));
+                        const auto result = service.compare_and_set(key, object->expected, object->value,
+                            request_identity(request), object->present.value_or(true));
                         if (result.error == raftkv::ServiceError::Conflict) {
                             return json_response(409, "{\"error\":\"conflict\"}");
                         }
-                        return service_response(node, result.error,
+                         return service_response(leader_hint(), result.error,
                             result.ok() ? "{\"index\":" + std::to_string(result.index) + "}" :
                             "{\"error\":\"cas_failed\"}");
                     }
@@ -366,6 +501,7 @@ int main(int argc, char* argv[]) {
                   << configuration.endpoint.host << ':' << transport.port() << std::endl;
 
         constexpr auto tick_interval = std::chrono::milliseconds{10};
+        std::unique_lock initial_lock(node_mutex);
         auto last_role = node.role();
         auto last_term = node.current_term();
         std::size_t demo_put_index = 0;
@@ -373,35 +509,79 @@ int main(int argc, char* argv[]) {
         auto last_log_index = node.last_log_index();
         auto last_commit_index = node.commit_index();
         auto last_applied_index = node.last_applied();
+        auto last_tick = std::chrono::steady_clock::now();
         std::cout << "state id=" << configuration.id << " role=" << role_name(last_role)
                   << " term=" << last_term << " log=" << node.last_log_index()
                   << " commit=" << node.commit_index() << " applied=" << node.last_applied()
                   << std::endl;
+        initial_lock.unlock();
         while (!stop_requested.load()) {
             std::this_thread::sleep_for(tick_interval);
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick);
+            last_tick = now;
+            std::optional<raftkv::RequestVoteRequest> election;
+            std::optional<raftkv::AppendEntriesRequest> heartbeat;
+            {
+                std::lock_guard lock(node_mutex);
+                demo_put_elapsed += elapsed;
+                if (demo_put_index < configuration.demo_puts.size() &&
+                    demo_put_elapsed >= std::chrono::milliseconds{300} &&
+                    node.role() == raftkv::NodeRole::Leader) {
+                    node.append_entry(raftkv::Command{
+                        .type = raftkv::CommandType::Put,
+                        .key = configuration.demo_puts[demo_put_index].first,
+                        .value = configuration.demo_puts[demo_put_index].second,
+                        .expected_value = "",
+                        .transaction_operations = {}});
+                    std::cout << "demo-put id=" << configuration.id << " key="
+                              << configuration.demo_puts[demo_put_index].first << std::endl;
+                    ++demo_put_index;
+                    demo_put_elapsed = std::chrono::milliseconds::zero();
+                }
+                election = node.tick(elapsed);
+                heartbeat = node.tick_heartbeat(elapsed);
+            }
+
+            if (election.has_value()) {
+                for (const auto peer : configuration.peer_endpoints) {
+                    try {
+                        const auto response = transport.send_request_vote(peer.first, *election);
+                        std::lock_guard lock(node_mutex);
+                        node.handle_request_vote_response(peer.first, response);
+                    } catch (const raftkv::TransportError&) {
+                    }
+                }
+            }
+            if (heartbeat.has_value()) {
+                for (const auto peer : configuration.peer_endpoints) {
+                    try {
+                        const auto response = transport.send_append_entries(peer.first, *heartbeat);
+                        std::lock_guard lock(node_mutex);
+                        if (response.term > node.current_term()) node.observe_higher_term(response.term);
+                    } catch (const raftkv::TransportError&) {
+                    }
+                }
+            }
+            std::vector<std::pair<raftkv::NodeId, raftkv::AppendEntriesRequest>> replication;
+            {
+                std::lock_guard lock(node_mutex);
+                for (const auto peer : node.peers()) {
+                    if (const auto request = node.replication_request(peer); request.has_value()) {
+                        replication.emplace_back(peer, *request);
+                    }
+                }
+            }
+            for (const auto& [peer, request] : replication) {
+                try {
+                    const auto response = transport.send_append_entries(peer, request);
+                    std::lock_guard lock(node_mutex);
+                    node.handle_replication_response(peer, request, response);
+                } catch (const raftkv::TransportError&) {
+                }
+            }
             std::lock_guard lock(node_mutex);
-            demo_put_elapsed += tick_interval;
-            if (demo_put_index < configuration.demo_puts.size() &&
-                demo_put_elapsed >= std::chrono::milliseconds{300} &&
-                node.role() == raftkv::NodeRole::Leader) {
-                node.append_entry(raftkv::Command{
-                    .type = raftkv::CommandType::Put,
-                    .key = configuration.demo_puts[demo_put_index].first,
-                    .value = configuration.demo_puts[demo_put_index].second,
-                    .expected_value = "",
-                    .transaction_operations = {}});
-                std::cout << "demo-put id=" << configuration.id << " key="
-                          << configuration.demo_puts[demo_put_index].first << std::endl;
-                ++demo_put_index;
-                demo_put_elapsed = std::chrono::milliseconds::zero();
-            }
-            if (const auto election = node.tick(tick_interval); election.has_value()) {
-                node.send_request_votes(transport, *election);
-            }
-            if (const auto heartbeat = node.tick_heartbeat(tick_interval); heartbeat.has_value()) {
-                node.send_heartbeat(transport, *heartbeat);
-            }
-            node.replicate_log(transport);
+            advertised_term.store(node.current_term());
             if (node.role() != last_role || node.current_term() != last_term ||
                 node.last_log_index() != last_log_index || node.commit_index() != last_commit_index ||
                 node.last_applied() != last_applied_index) {

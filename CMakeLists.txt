@@ -21,9 +21,12 @@ add_library(raft_core
     src/server/transaction.cpp
     src/client/client.cpp
     src/client/http_client.cpp
+    src/serialization/json.cpp
 )
 target_include_directories(raft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_options(raft_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(raft_core PRIVATE -Wall -Wextra -Wpedantic
+    -Wno-missing-field-initializers -Wno-misleading-indentation
+    -Wno-range-loop-construct)
 target_link_libraries(raft_core PUBLIC Threads::Threads)
 if(RAFTKV_ENABLE_TSAN)
     target_compile_options(raft_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
@@ -34,13 +37,17 @@ add_executable(raft_node
     src/server/main.cpp
 )
 target_link_libraries(raft_node PRIVATE raft_core)
-target_compile_options(raft_node PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(raft_node PRIVATE -Wall -Wextra -Wpedantic
+    -Wno-missing-field-initializers -Wno-misleading-indentation
+    -Wno-range-loop-construct)
 
 add_executable(dashboard_backend
     src/dashboard/main.cpp
 )
 target_link_libraries(dashboard_backend PRIVATE raft_core)
-target_compile_options(dashboard_backend PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dashboard_backend PRIVATE -Wall -Wextra -Wpedantic
+    -Wno-missing-field-initializers -Wno-misleading-indentation
+    -Wno-range-loop-construct)
 
 enable_testing()
 find_package(GTest REQUIRED)

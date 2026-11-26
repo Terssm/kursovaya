@@ -2,6 +2,11 @@
 #include "raft/raft_node.hpp"
 
 #include <chrono>
+#include <future>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -121,5 +126,45 @@ TEST(TcpTransport, ReplicatesLogEntryOverTcp) {
     EXPECT_TRUE(response.success);
     ASSERT_EQ(follower.log().size(), 1U);
     EXPECT_EQ(follower.log()[0].command.value, "value");
+    server.stop();
+}
+
+TEST(TcpTransport, StopsWhenPeerSendsOnlyPartialFrame) {
+    TcpTransport server(2, {"127.0.0.1", 0}, {}, std::chrono::milliseconds{100});
+    server.start();
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(server.port());
+    ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    const std::uint8_t partial_header = 0;
+    ASSERT_EQ(::send(fd, &partial_header, sizeof(partial_header), MSG_NOSIGNAL), 1);
+
+    auto stop = std::async(std::launch::async, [&server] { server.stop(); });
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds{1}), std::future_status::ready);
+    ::close(fd);
+}
+
+TEST(TcpTransport, ReplicatesLargeLogInBoundedBatches) {
+    TcpTransport server(2, {"127.0.0.1", 0}, {});
+    RaftNode follower(2, {1});
+    server.set_append_entries_handler(
+        [&follower](const AppendEntriesRequest& request) { return follower.handle_append_entries(request); });
+    server.start();
+
+    TcpTransport client(1, {"127.0.0.1", 0}, {{2, {"127.0.0.1", server.port()}}});
+    RaftNode leader(1, {2});
+    leader.start_election();
+    leader.handle_request_vote_response(2, {1, true});
+    ASSERT_EQ(leader.role(), NodeRole::Leader);
+    for (int index = 0; index < 10001; ++index) {
+        leader.append_entry({CommandType::Put, "key-" + std::to_string(index), "value"});
+    }
+
+    leader.replicate_log(client);
+
+    EXPECT_EQ(follower.last_log_index(), 10001U);
     server.stop();
 }

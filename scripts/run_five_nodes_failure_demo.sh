@@ -45,7 +45,7 @@ current_leader() {
     for id in "${NODE_IDS[@]}"; do
         [[ "${RUNNING[${id}]:-0}" == 1 ]] || continue
         state="$(latest_state "${id}" || true)"
-        if [[ "${state}" == *' role=Leader '* ]]; then
+        if [[ "${state}" =~ ^state\ id=${id}\ role=Leader\ term=[0-9]+\ log=[0-9]+\ commit=[0-9]+\ applied=[0-9]+ ]]; then
             printf '%s\n' "${id}"
             return 0
         fi
@@ -127,8 +127,10 @@ for id in "${NODE_IDS[@]}"; do
 done
 
 term_before_quorum_loss="$(latest_state "${new_leader}" | awk -F'term=' '{print $2}' | awk '{print $1}')"
+[[ "${term_before_quorum_loss}" =~ ^[0-9]+$ ]] || { printf 'Invalid term before quorum loss.\n' >&2; exit 1; }
 sleep 1
 term_after_quorum_loss="$(latest_state "${new_leader}" | awk -F'term=' '{print $2}' | awk '{print $1}')"
+[[ "${term_after_quorum_loss}" =~ ^[0-9]+$ ]] || { printf 'Invalid term after quorum loss.\n' >&2; exit 1; }
 if [[ "${term_before_quorum_loss}" != "${term_after_quorum_loss}" ]]; then
     printf 'The remaining leader changed term without quorum: before=%s after=%s\n' \
         "${term_before_quorum_loss}" "${term_after_quorum_loss}" >&2

@@ -29,14 +29,21 @@ wait_for_url http://127.0.0.1:5900/health
 wait_for_url http://127.0.0.1:8080/
 
 cluster_json="$(curl --fail --silent http://127.0.0.1:5900/api/cluster)"
-if [[ "${cluster_json}" != *'"healthy":true'* ]]; then
-    printf 'Dashboard did not report healthy nodes: %s\n' "${cluster_json}" >&2
-    exit 1
-fi
-if [[ "${cluster_json}" != *'"leader_id":'* && "${cluster_json}" != *'"leader_id":null'* ]]; then
-    printf 'Dashboard response has no leader field: %s\n' "${cluster_json}" >&2
-    exit 1
-fi
+python3 - "${cluster_json}" <<'PY'
+import json
+import sys
+payload = json.loads(sys.argv[1])
+assert isinstance(payload["nodes"], list) and payload["nodes"]
+assert isinstance(payload["healthy_count"], int)
+assert isinstance(payload["quorum"], bool)
+assert isinstance(payload["ready"], bool)
+assert payload["healthy_count"] == sum(1 for node in payload["nodes"] if node["healthy"])
+assert payload["ready"] == (payload["quorum"] and payload["leader_id"] is not None)
+for node in payload["nodes"]:
+    if node["healthy"]:
+        for field in ("node_id", "term", "role", "commit_index", "last_applied", "last_log_index"):
+            assert field in node["status"]
+PY
 
 printf 'Docker Compose demo completed successfully.\n'
 printf 'Dashboard: http://127.0.0.1:8080/\n'

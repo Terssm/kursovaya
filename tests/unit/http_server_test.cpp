@@ -8,6 +8,8 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <future>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -104,4 +106,43 @@ TEST(HttpServer, WritesCustomResponseHeaders) {
     EXPECT_NE(response.find("503 Service Unavailable"), std::string::npos);
     EXPECT_NE(response.find("X-Raft-Leader: 2"), std::string::npos);
     server.stop();
+}
+
+TEST(HttpServer, ConcurrentRequestsAndStopAreBounded) {
+    HttpServer server("127.0.0.1", 0, [](const HttpRequest&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return HttpResponse{.status = 200, .body = "ok"};
+    });
+    server.start();
+    const auto port = server.port();
+    std::vector<std::future<std::string>> requests;
+    for (int index = 0; index < 16; ++index) {
+        requests.emplace_back(std::async(std::launch::async, [port] {
+            return request(port, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }));
+    }
+    auto stop = std::async(std::launch::async, [&server] { server.stop(); });
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds{2}), std::future_status::ready);
+    for (auto& future : requests) future.wait();
+}
+
+TEST(HttpServer, SilentClientsDoNotBlockShutdown) {
+    HttpServer server("127.0.0.1", 0, [](const HttpRequest&) {
+        return HttpResponse{.status = 200, .body = "ok"};
+    });
+    server.start();
+    std::vector<int> clients;
+    for (int index = 0; index < 16; ++index) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(fd, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(server.port());
+        ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1);
+        ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+        clients.push_back(fd);
+    }
+    auto stop = std::async(std::launch::async, [&server] { server.stop(); });
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds{2}), std::future_status::ready);
+    for (const auto fd : clients) ::close(fd);
 }

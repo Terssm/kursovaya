@@ -18,6 +18,7 @@ enum class ServiceError {
     NoQuorum,
     Conflict,
     Timeout,
+    InvalidRequest,
 };
 
 struct WriteResult {
@@ -36,20 +37,28 @@ struct ReadResult {
 
 class KvService {
 public:
-    KvService(RaftNode& raft, Transport& transport, Storage& storage);
+    KvService(RaftNode& raft, Transport& transport, Storage& storage,
+              std::mutex* node_mutex = nullptr);
 
     WriteResult put(std::string key, std::string value, RequestIdentity identity = {});
     WriteResult erase(std::string key, RequestIdentity identity = {});
     WriteResult compare_and_set(std::string key, std::string expected_value, std::string new_value,
-                                RequestIdentity identity = {});
-    WriteResult commit_transaction(std::vector<TransactionOperation> operations, RequestIdentity identity = {});
+                                RequestIdentity identity = {}, std::optional<bool> expected_present = std::nullopt);
+    WriteResult commit_transaction(std::vector<TransactionOperation> operations,
+                                   RequestIdentity identity = {},
+                                   std::vector<TransactionOperation> read_set = {});
     ReadResult get(const std::string& key);
+    bool ready();
 
 private:
     RaftNode& raft_;
     Transport& transport_;
     Storage& storage_;
     mutable std::mutex mutex_;
+    std::mutex* node_mutex_{nullptr};
+
+    bool committed_entry_matches(LogIndex index, const Command& expected) const;
+    bool committed_entry_matches(LogIndex index, Term term, const Command& expected) const;
 };
 
 } // namespace raftkv

@@ -64,6 +64,7 @@ health="$(curl -sS --fail "http://127.0.0.1:$((5400 + leader))/health")"
 
 put_status="$(curl -sS -o "${RUN_DIR}/put.response" -w '%{http_code}' \
     -X PUT -H 'Content-Type: application/json' \
+    -H 'X-Client-Id: http-demo' -H 'X-Request-Id: put-1' \
     -d '{"value":"http-value"}' "http://127.0.0.1:$((5400 + leader))/kv/http-key")"
 [[ "${put_status}" == 200 ]] || { printf 'PUT failed with HTTP %s\n' "${put_status}" >&2; exit 1; }
 
@@ -74,13 +75,15 @@ get_response="$(curl -sS --fail "http://127.0.0.1:$((5400 + leader))/kv/http-key
 }
 
 delete_status="$(curl -sS -o "${RUN_DIR}/delete.response" -w '%{http_code}' \
-    -X DELETE "http://127.0.0.1:$((5400 + leader))/kv/http-key")"
+    -X DELETE -H 'X-Client-Id: http-demo' -H 'X-Request-Id: delete-1' \
+    "http://127.0.0.1:$((5400 + leader))/kv/http-key")"
 [[ "${delete_status}" == 200 ]] || { printf 'DELETE failed with HTTP %s\n' "${delete_status}" >&2; exit 1; }
 
 printf 'HTTP health, status, PUT, GET and DELETE passed.\n'
 
 cas_status="$(curl -sS -o "${RUN_DIR}/cas.response" -w '%{http_code}' \
     -X POST -H 'Content-Type: application/json' \
+    -H 'X-Client-Id: http-demo' -H 'X-Request-Id: cas-1' \
     -d '{"expected":"","value":"cas-value"}' \
     "http://127.0.0.1:$((5400 + leader))/kv/cas-key/cas")"
 [[ "${cas_status}" == 200 ]] || { printf 'CAS failed with HTTP %s\n' "${cas_status}" >&2; exit 1; }
@@ -100,6 +103,7 @@ for id in "${NODE_IDS[@]}"; do
 done
 follower_status="$(curl -sS -o "${RUN_DIR}/follower-put.response" -w '%{http_code}' \
     -X PUT -H 'Content-Type: application/json' -d '{"value":"must-fail"}' \
+    -H 'X-Client-Id: http-demo' -H 'X-Request-Id: follower-put-1' \
     "http://127.0.0.1:$((5400 + follower))/kv/follower-key")"
 [[ "${follower_status}" == 503 ]] || {
     printf 'Follower write unexpectedly returned HTTP %s\n' "${follower_status}" >&2

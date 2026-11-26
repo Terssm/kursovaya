@@ -50,6 +50,7 @@ LogIndex RaftNode::last_log_index() const noexcept {
 Term RaftNode::last_log_term() const noexcept {
     return log_.empty() ? 0 : log_.back().term;
 }
+bool RaftNode::failed() const noexcept { return failed_; }
 const std::vector<LogEntry>& RaftNode::log() const noexcept { return log_; }
 const std::vector<LogEntry>& RaftNode::applied_entries() const noexcept { return applied_entries_; }
 std::optional<bool> RaftNode::apply_result(LogIndex index) const {
@@ -71,12 +72,34 @@ std::optional<LogEntry> RaftNode::request_entry(const RequestIdentity& identity)
     }
     return std::nullopt;
 }
-void RaftNode::attach_state_machine(StateMachine& state_machine) noexcept {
+
+bool RaftNode::request_matches(const RequestIdentity& identity, const Command& command) const {
+    const auto entry = request_entry(identity);
+    if (!entry.has_value()) return true;
+    const auto& stored = entry->command;
+    if (stored.type != command.type || stored.key != command.key || stored.value != command.value ||
+        stored.expected_value != command.expected_value || stored.expected_present != command.expected_present ||
+            stored.transaction_operations.size() != command.transaction_operations.size() ||
+            stored.transaction_read_set.size() != command.transaction_read_set.size()) return false;
+    for (std::size_t index = 0; index < stored.transaction_operations.size(); ++index) {
+        const auto& left = stored.transaction_operations[index];
+        const auto& right = command.transaction_operations[index];
+        if (left.type != right.type || left.key != right.key || left.value != right.value ||
+             left.expected_value != right.expected_value || left.expected_present != right.expected_present) return false;
+    }
+    for (std::size_t index = 0; index < stored.transaction_read_set.size(); ++index) {
+        if (stored.transaction_read_set[index].key != command.transaction_read_set[index].key ||
+            stored.transaction_read_set[index].expected_value != command.transaction_read_set[index].expected_value ||
+            stored.transaction_read_set[index].expected_present != command.transaction_read_set[index].expected_present) return false;
+    }
+        return true;
+    }
+void RaftNode::attach_state_machine(StateMachine& state_machine) {
     state_machine_ = &state_machine;
     apply_committed_entries();
 }
 
-void RaftNode::save_state() const { persist_state(); }
+void RaftNode::save_state() { persist_state(); }
 
 RequestVoteRequest RaftNode::start_election() {
     ++current_term_;
@@ -97,15 +120,31 @@ RequestVoteRequest RaftNode::start_election() {
 }
 
 LogEntry RaftNode::append_entry(Command command) {
-    if (role_ != NodeRole::Leader) {
+    if (failed_ || role_ != NodeRole::Leader) {
         throw std::logic_error("only leader can append log entries");
+    }
+    if (command.transaction_operations.size() > kMaxTransactionItems ||
+        command.transaction_read_set.size() > kMaxTransactionItems) {
+        throw std::invalid_argument("transaction contains too many items");
+    }
+    const auto command_size = command_wire_size(command);
+    if (!command_size.has_value() ||
+        command_size.value() + sizeof(Term) + sizeof(LogIndex) > kMaxAppendEntriesPayload) {
+        throw std::invalid_argument("Raft command exceeds transport payload limit");
     }
     LogEntry entry{
         .term = current_term_,
         .index = last_log_index() + 1,
         .command = std::move(command)};
     log_.push_back(entry);
-    persist_state();
+    try {
+        persist_state();
+    } catch (...) {
+        log_.pop_back();
+        failed_ = true;
+        role_ = NodeRole::Follower;
+        throw;
+    }
     return entry;
 }
 
@@ -124,7 +163,7 @@ void RaftNode::send_request_votes(Transport& transport, const RequestVoteRequest
 }
 
 std::optional<RequestVoteRequest> RaftNode::tick(std::chrono::milliseconds elapsed) {
-    if (elapsed <= std::chrono::milliseconds::zero() || role_ == NodeRole::Leader) {
+    if (failed_ || elapsed <= std::chrono::milliseconds::zero() || role_ == NodeRole::Leader) {
         return std::nullopt;
     }
 
@@ -138,7 +177,7 @@ std::optional<RequestVoteRequest> RaftNode::tick(std::chrono::milliseconds elaps
 
 std::optional<AppendEntriesRequest> RaftNode::tick_heartbeat(
     std::chrono::milliseconds elapsed) {
-    if (elapsed <= std::chrono::milliseconds::zero() || role_ != NodeRole::Leader) {
+    if (failed_ || elapsed <= std::chrono::milliseconds::zero() || role_ != NodeRole::Leader) {
         return std::nullopt;
     }
 
@@ -163,6 +202,7 @@ void RaftNode::send_heartbeat(Transport& transport, const AppendEntriesRequest& 
         try {
             const auto response = transport.send_append_entries(peer, heartbeat);
             if (response.term > current_term_) observe_higher_term(response.term);
+            if (role_ != NodeRole::Leader || current_term_ != heartbeat.term) return;
         } catch (const TransportError&) {
             // A failed heartbeat will be retried during the next heartbeat interval.
         }
@@ -179,6 +219,7 @@ bool RaftNode::confirm_leadership(Transport& transport) {
         .prev_log_term = 0,
         .entries = {},
         .leader_commit = commit_index_};
+    const auto probe_term = current_term_;
     std::size_t acknowledgements = 1;
     for (const auto peer : peers_) {
         try {
@@ -187,6 +228,7 @@ bool RaftNode::confirm_leadership(Transport& transport) {
                 observe_higher_term(response.term);
                 return false;
             }
+            if (role_ != NodeRole::Leader || current_term_ != probe_term) return false;
             if (response.term == current_term_ && response.success) ++acknowledgements;
         } catch (const TransportError&) {
             // An unavailable peer cannot confirm the current leadership.
@@ -198,38 +240,60 @@ bool RaftNode::confirm_leadership(Transport& transport) {
 void RaftNode::replicate_log(Transport& transport) {
     if (role_ != NodeRole::Leader) return;
     for (const auto peer : peers_) {
-        const auto next = next_index_[peer];
-        const auto previous = next == 0 ? 0 : next - 1;
-        AppendEntriesRequest request{
-            .term = current_term_,
-            .leader_id = id_,
-            .prev_log_index = previous,
-            .prev_log_term = previous == 0 ? 0 : log_[previous - 1].term,
-            .entries = {},
-            .leader_commit = commit_index_};
-        if (next <= last_log_index()) {
-            request.entries.assign(log_.begin() + static_cast<std::ptrdiff_t>(next - 1), log_.end());
-        }
-        try {
-            const auto response = transport.send_append_entries(peer, request);
-            if (response.term > current_term_) {
-                observe_higher_term(response.term);
-                return;
+        for (std::size_t batch = 0; batch <= log_.size() && role_ == NodeRole::Leader; ++batch) {
+            const auto next = next_index_[peer];
+            const auto previous = next == 0 ? 0 : next - 1;
+            AppendEntriesRequest request{
+                .term = current_term_,
+                .leader_id = id_,
+                .prev_log_index = previous,
+                .prev_log_term = previous == 0 ? 0 : log_[previous - 1].term,
+                .entries = {},
+                .leader_commit = commit_index_};
+            if (next <= last_log_index()) {
+                constexpr std::size_t max_entries_per_batch = 256;
+                const auto begin = log_.begin() + static_cast<std::ptrdiff_t>(next - 1);
+                std::size_t batch_size = 0;
+                for (auto iterator = begin; iterator != log_.end() &&
+                     request.entries.size() < max_entries_per_batch; ++iterator) {
+                    const std::vector<LogEntry> candidate{*iterator};
+                    const auto candidate_size = append_entries_payload_size(candidate);
+                    const auto next_size = candidate_size.has_value() ?
+                        batch_size + candidate_size.value() -
+                            (sizeof(std::uint8_t) + sizeof(Term) + sizeof(NodeId) +
+                             sizeof(LogIndex) + sizeof(Term) + sizeof(std::uint32_t) + sizeof(LogIndex)) :
+                        kMaxAppendEntriesPayload + 1;
+                    if (!candidate_size.has_value() || next_size > kMaxAppendEntriesPayload) break;
+                    request.entries.push_back(*iterator);
+                    batch_size = next_size;
+                }
             }
-            if (response.success) {
-                match_index_[peer] = request.entries.empty() ? previous : request.entries.back().index;
-                next_index_[peer] = match_index_[peer] + 1;
-                advance_commit_index();
-            } else if (next_index_[peer] > 1) {
-                --next_index_[peer];
+            try {
+                const auto response = transport.send_append_entries(peer, request);
+                if (response.term > current_term_) {
+                    observe_higher_term(response.term);
+                    return;
+                }
+                if (role_ != NodeRole::Leader || current_term_ != request.term) return;
+                if (response.success) {
+                    match_index_[peer] = request.entries.empty() ? previous : request.entries.back().index;
+                    next_index_[peer] = match_index_[peer] + 1;
+                    advance_commit_index();
+                    if (next_index_[peer] > last_log_index()) break;
+                } else if (next_index_[peer] > 1) {
+                    --next_index_[peer];
+                } else {
+                    break;
+                }
+            } catch (const TransportError&) {
+                break;
             }
-        } catch (const TransportError&) {
-            // The next scheduler tick retries the same entry.
         }
     }
 }
 
 RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& request) {
+    if (failed_) return {.term = current_term_, .vote_granted = false};
     if (request.term < current_term_) {
         return RequestVoteResponse{.term = current_term_, .vote_granted = false};
     }
@@ -252,6 +316,7 @@ RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& requ
 }
 
 AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest& request) {
+    if (failed_) return {.term = current_term_, .success = false};
     if (request.term < current_term_) {
         return AppendEntriesResponse{.term = current_term_, .success = false};
     }
@@ -260,42 +325,152 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
         observe_higher_term(request.term);
     }
 
+    // A current-term leader contact is valid even when the log does not match.
+    // Role and election timer handling must not depend on log reconciliation.
+    role_ = NodeRole::Follower;
+    leader_id_ = request.leader_id;
+    reset_election_timer();
+
     if (request.prev_log_index > last_log_index() ||
         (request.prev_log_index != 0 && log_[request.prev_log_index - 1].term != request.prev_log_term)) {
         return AppendEntriesResponse{.term = current_term_, .success = false};
     }
 
-    std::size_t entry_offset = 0;
-    while (entry_offset < request.entries.size()) {
+    const auto valid_command_type = [](CommandType type) {
+        switch (type) {
+        case CommandType::Put:
+        case CommandType::Delete:
+        case CommandType::CompareAndSet:
+        case CommandType::TransactionCommit:
+        case CommandType::Noop:
+            return true;
+        }
+        return false;
+    };
+    const auto same_identity = [](const RequestIdentity& left, const RequestIdentity& right) {
+        return left.client_id == right.client_id && left.request_id == right.request_id;
+    };
+    const auto same_command = [&same_identity](const Command& left, const Command& right) {
+        if (left.type != right.type || left.key != right.key || left.value != right.value ||
+            left.expected_value != right.expected_value || left.expected_present != right.expected_present ||
+            !same_identity(left.request_identity, right.request_identity) ||
+             left.transaction_operations.size() != right.transaction_operations.size() ||
+             left.transaction_read_set.size() != right.transaction_read_set.size()) {
+            return false;
+        }
+        for (std::size_t index = 0; index < left.transaction_operations.size(); ++index) {
+            const auto& lhs = left.transaction_operations[index];
+            const auto& rhs = right.transaction_operations[index];
+         if (lhs.type != rhs.type || lhs.key != rhs.key || lhs.value != rhs.value ||
+             lhs.expected_value != rhs.expected_value || lhs.expected_present != rhs.expected_present) {
+                return false;
+            }
+        }
+        for (std::size_t index = 0; index < left.transaction_read_set.size(); ++index) {
+            const auto& lhs = left.transaction_read_set[index];
+            const auto& rhs = right.transaction_read_set[index];
+            if (lhs.key != rhs.key || lhs.expected_value != rhs.expected_value ||
+                lhs.expected_present != rhs.expected_present) return false;
+        }
+        return true;
+    };
+
+    // Validate the complete batch before changing the local log. This keeps a
+    // malformed suffix from partially modifying the follower.
+    for (std::size_t entry_offset = 0; entry_offset < request.entries.size(); ++entry_offset) {
         const auto& incoming = request.entries[entry_offset];
-        if (incoming.index == 0 || incoming.index != request.prev_log_index + entry_offset + 1) {
+        if (incoming.index == 0 || incoming.term == 0 || incoming.term > request.term ||
+            incoming.index != request.prev_log_index + entry_offset + 1 ||
+            !valid_command_type(incoming.command.type)) {
             return AppendEntriesResponse{.term = current_term_, .success = false};
         }
         const auto position = static_cast<std::size_t>(incoming.index - 1);
-        if (position > log_.size()) {
+        if (position < log_.size() && position < commit_index_ &&
+            (log_[position].term != incoming.term ||
+             !same_command(log_[position].command, incoming.command))) {
+            // A committed prefix is immutable. A leader with an inconsistent
+            // committed prefix must not make this node diverge further.
             return AppendEntriesResponse{.term = current_term_, .success = false};
         }
-        if (position < log_.size() && log_[position].term != incoming.term) {
+    }
+
+    std::size_t entry_offset = 0;
+    while (entry_offset < request.entries.size()) {
+        const auto position = static_cast<std::size_t>(request.entries[entry_offset].index - 1);
+        if (position == log_.size()) break;
+        if (log_[position].term != request.entries[entry_offset].term) {
             log_.resize(position);
             break;
         }
-        if (position == log_.size()) break;
         ++entry_offset;
     }
     for (; entry_offset < request.entries.size(); ++entry_offset) {
         log_.push_back(request.entries[entry_offset]);
     }
 
-    if (request.leader_commit > commit_index_) {
-        commit_index_ = std::min(request.leader_commit, last_log_index());
+    const auto matched_index = request.prev_log_index + request.entries.size();
+    const auto confirmed_commit = std::min(request.leader_commit, matched_index);
+    // A short or delayed RPC cannot revoke an already committed prefix.
+    if (confirmed_commit > commit_index_) {
+        commit_index_ = confirmed_commit;
         apply_committed_entries();
     }
     persist_state();
 
-    role_ = NodeRole::Follower;
-    leader_id_ = request.leader_id;
-    reset_election_timer();
     return AppendEntriesResponse{.term = current_term_, .success = true};
+}
+
+bool RaftNode::establish_current_term_barrier(Transport& transport) {
+    if (failed_ || role_ != NodeRole::Leader) return false;
+
+    bool has_current_term_entry = false;
+    for (const auto& entry : log_) {
+        if (entry.term == current_term_) {
+            has_current_term_entry = true;
+            if (entry.index <= commit_index_ && last_applied_ >= commit_index_) return true;
+        }
+    }
+
+    if (!has_current_term_entry && !log_.empty()) {
+        append_entry(Command{.type = CommandType::Noop, .key = {}, .value = {},
+                             .expected_value = {}, .transaction_operations = {},
+                             .request_identity = {}});
+    }
+    // A follower may need several rounds to walk nextIndex back to the
+    // matching prefix before accepting the barrier entry.
+    for (std::size_t attempt = 0; attempt <= log_.size() && role_ == NodeRole::Leader; ++attempt) {
+        replicate_log(transport);
+    }
+
+    bool has_committed_current_term_entry = false;
+    for (const auto& entry : log_) {
+        if (entry.term == current_term_ && entry.index <= commit_index_) {
+            has_committed_current_term_entry = true;
+            break;
+        }
+    }
+    return role_ == NodeRole::Leader && has_committed_current_term_entry &&
+        last_applied_ >= commit_index_;
+}
+
+bool RaftNode::establish_read_barrier(Transport& transport) {
+    if (failed_ || role_ != NodeRole::Leader) return false;
+    bool has_current_term_entry = false;
+    for (const auto& entry : log_) {
+        if (entry.term == current_term_) {
+            has_current_term_entry = true;
+            break;
+        }
+    }
+    if (!has_current_term_entry && log_.empty()) {
+        return confirm_leadership(transport);
+    }
+    if (!has_current_term_entry) {
+        append_entry(Command{.type = CommandType::Noop, .key = {}, .value = {},
+                             .expected_value = {}, .transaction_operations = {},
+                             .request_identity = {}});
+    }
+    return establish_current_term_barrier(transport);
 }
 
 void RaftNode::handle_request_vote_response(NodeId voter, const RequestVoteResponse& response) {
@@ -358,6 +533,54 @@ void RaftNode::observe_higher_term(Term term) {
 std::size_t RaftNode::votes_received() const noexcept { return votes_received_.size(); }
 
 std::size_t RaftNode::majority() const noexcept { return (peers_.size() + 1U) / 2U + 1U; }
+const std::vector<NodeId>& RaftNode::peers() const noexcept { return peers_; }
+
+std::optional<AppendEntriesRequest> RaftNode::replication_request(NodeId peer) const {
+    if (role_ != NodeRole::Leader) return std::nullopt;
+    const auto found = next_index_.find(peer);
+    if (found == next_index_.end()) return std::nullopt;
+    const auto next = found->second;
+    const auto previous = next == 0 ? 0 : next - 1;
+    AppendEntriesRequest request{
+        .term = current_term_, .leader_id = id_, .prev_log_index = previous,
+        .prev_log_term = previous == 0 ? 0 : log_[previous - 1].term,
+        .entries = {}, .leader_commit = commit_index_};
+    if (next <= last_log_index()) {
+        constexpr std::size_t max_entries_per_batch = 256;
+        const auto begin = log_.begin() + static_cast<std::ptrdiff_t>(next - 1);
+        std::size_t batch_size = 0;
+        for (auto iterator = begin; iterator != log_.end() &&
+             request.entries.size() < max_entries_per_batch; ++iterator) {
+            const std::vector<LogEntry> candidate{*iterator};
+            const auto candidate_size = append_entries_payload_size(candidate);
+            const auto next_size = candidate_size.has_value() ?
+                batch_size + candidate_size.value() -
+                    (sizeof(std::uint8_t) + sizeof(Term) + sizeof(NodeId) +
+                     sizeof(LogIndex) + sizeof(Term) + sizeof(std::uint32_t) + sizeof(LogIndex)) :
+                kMaxAppendEntriesPayload + 1;
+            if (!candidate_size.has_value() || next_size > kMaxAppendEntriesPayload) break;
+            request.entries.push_back(*iterator);
+            batch_size = next_size;
+        }
+    }
+    return request;
+}
+
+void RaftNode::handle_replication_response(NodeId peer, const AppendEntriesRequest& request,
+                                           const AppendEntriesResponse& response) {
+    if (role_ != NodeRole::Leader || current_term_ != request.term) return;
+    if (response.term > current_term_) {
+        observe_higher_term(response.term);
+        return;
+    }
+    if (response.success) {
+        match_index_[peer] = request.entries.empty() ? request.prev_log_index : request.entries.back().index;
+        next_index_[peer] = match_index_[peer] + 1;
+        advance_commit_index();
+    } else if (next_index_[peer] > 1) {
+        --next_index_[peer];
+    }
+}
 
 std::chrono::milliseconds RaftNode::election_timeout() const noexcept {
     return election_timeout_;
@@ -382,13 +605,21 @@ void RaftNode::reset_heartbeat_timer() {
     heartbeat_elapsed_ = std::chrono::milliseconds::zero();
 }
 
-void RaftNode::persist_state() const {
+void RaftNode::persist_state() {
     if (persistence_ == nullptr) return;
-    persistence_->save(PersistentState{
-        .current_term = current_term_,
-        .voted_for = voted_for_,
-        .commit_index = commit_index_,
-        .log = log_});
+    if (failed_) throw PersistenceError("RaftNode is stopped after persistence failure");
+    try {
+        persistence_->save(PersistentState{
+            .current_term = current_term_,
+            .voted_for = voted_for_,
+            .commit_index = commit_index_,
+            .log = log_});
+    } catch (...) {
+        failed_ = true;
+        role_ = NodeRole::Follower;
+        leader_id_.reset();
+        throw;
+    }
 }
 
 void RaftNode::advance_commit_index() {
@@ -425,11 +656,17 @@ void RaftNode::apply_committed_entries() {
         applied_entries_.push_back(entry);
         ++last_applied_;
     }
+
+    if (applied_entries_.size() > kMaxAppliedHistoryEntries) {
+        const auto excess = applied_entries_.size() - kMaxAppliedHistoryEntries;
+        applied_entries_.erase(applied_entries_.begin(), applied_entries_.begin() +
+                               static_cast<std::ptrdiff_t>(excess));
+    }
 }
 
 std::string RaftNode::request_key(const RequestIdentity& identity) {
     if (!identity.valid()) return {};
-    return identity.client_id + '\n' + identity.request_id;
+    return std::to_string(identity.client_id.size()) + ":" + identity.client_id + identity.request_id;
 }
 
 } // namespace raftkv

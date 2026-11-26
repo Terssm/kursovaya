@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <mutex>
 
 namespace raftkv {
 
@@ -33,6 +34,7 @@ private:
         bool active{true};
         std::unique_ptr<RaftNode> node;
         std::unique_ptr<TcpTransport> transport;
+        std::shared_ptr<std::mutex> mutex{std::make_shared<std::mutex>()};
     };
 
     std::vector<Member> members_;

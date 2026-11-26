@@ -37,6 +37,12 @@ latest_state() {
     awk '/^state id=/{line=$0} END{if (line != "") print line}' "${RUN_DIR}/node-${id}.log"
 }
 
+state_field() {
+    local state="$1" field="$2"
+    [[ "${state}" =~ (^|[[:space:]])${field}=([0-9]+)($|[[:space:]]) ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[2]}"
+}
+
 start_node() {
     local id="$1"
     local peers=()
@@ -116,7 +122,10 @@ start_node "${lagging_node}"
 deadline=$((SECONDS + 8))
 while (( SECONDS < deadline )); do
     state="$(latest_state "${lagging_node}" || true)"
-    if [[ "${state}" == *' log=3 commit=3 applied=3'* ]]; then
+    log_index="$(state_field "${state}" log || true)"
+    commit_index="$(state_field "${state}" commit || true)"
+    applied_index="$(state_field "${state}" applied || true)"
+    if [[ "${log_index}" == 3 && "${commit_index}" == 3 && "${applied_index}" == 3 ]]; then
         printf 'Node %s caught up: %s\n' "${lagging_node}" "${state}"
         printf 'Five-node rejoin/catch-up demo completed successfully.\n'
         exit 0

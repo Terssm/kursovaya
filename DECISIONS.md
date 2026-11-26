@@ -199,7 +199,7 @@ Retry semantics должны быть определены до реализац
 
 # ADR-011 — Linearizable Reads
 
-Статус: Принято для текущей учебной реализации.
+Статус: Обновлено после R2; принято для текущей учебной реализации.
 
 Механизм:
 
@@ -211,6 +211,11 @@ Retry semantics должны быть определены до реализац
 - ответ с большим term переводит leader в follower, а чтение завершается
   ошибкой `NoQuorum`;
 - отсутствие majority также возвращает `NoQuorum`.
+- после election leader устанавливает current-term barrier: если в текущем term
+  ещё нет записи, добавляется пустая `Noop`-команда и реплицируется на majority;
+  только после её commit разрешаются reads и завершается retry старых записей.
+- `Noop` не изменяет KV StateMachine, но проходит через обычный log/commit/apply
+  path и сохраняется в persistence.
 
 Это упрощённый ReadIndex-подобный механизм. Он не читает данные с follower и
 не считает локальную роль leader достаточной гарантией актуальности. При
@@ -220,6 +225,8 @@ Retry semantics должны быть определены до реализац
 
 - подтверждение выполняется синхронно;
 - отдельный read context/index пока не передаётся в RPC;
+- barrier выполняется синхронно и использует обычную Raft log entry вместо
+  отдельного ReadIndex context;
 - конкурентные клиентские сценарии и полноценный HTTP API будут добавлены
   позже.
 
@@ -261,6 +268,7 @@ expected value и new value. Сравнение и изменение выпол
 - `READ` выполняет linearizable read через `KvService`;
 - `WRITE` и `DELETE` буферизуют операции вместе с прочитанным expected value;
 - `COMMIT` формирует одну `TransactionCommit` Raft-команду;
+- команда содержит отдельный полный `read_set` из ключей и expected values;
 - state machine сначала проверяет expected value всех операций, затем применяет
   все изменения;
 - конфликт оставляет все ключи транзакции без изменений;
@@ -298,7 +306,7 @@ Persistence будет добавляться отдельным этапом.
 
 # ADR-014 — Persistence
 
-Статус: Принято для первого recovery-этапа.
+Статус: Обновлено в R6 для текущей учебной snapshot-модели.
 
 Решение:
 
@@ -311,10 +319,15 @@ Persistence будет добавляться отдельным этапом.
 - uncommitted entries сохраняются в log для последующей reconciliation, но не
   применяются к KV storage;
 - повреждённые данные отклоняются через `PersistenceError`.
+- snapshot write выполняет `fsync` временного файла, `rename` основного файла и
+  `fsync` родительского каталога;
+- trailing bytes после полного snapshot отклоняются;
+- при ошибке persistence до подтверждения записи in-memory append откатывается.
 
-Ограничения: это учебный snapshot, а не production WAL; fsync policy и
-compaction пока не реализованы. KV storage восстанавливается replay committed
-Raft entries.
+Ограничения: это учебный snapshot, а не production WAL; checksum/compaction и
+power-loss VM tests не реализованы. KV storage восстанавливается replay committed
+Raft entries. Fault-injection seam и terminal fail-stop policy реализованы для
+ошибок file sync/rename/directory sync.
 
 ---
 
@@ -547,6 +560,33 @@ length-prefixed бинарного протокола. Сервер transport п
 - внешний API и полноценная отмена уже выполняющегося client request ещё не
   реализованы;
 - runtime scheduler пока остаётся учебным синхронным циклом.
+
+---
+
+# ADR-036 — Runtime ownership и monotonic scheduler
+
+Дата: 2026-11-26
+
+Статус: Принято для текущего учебного R5-подэтапа.
+
+Решение:
+
+- В process runtime единственным владельцем `RaftNode` является `main()`;
+  callbacks TCP, HTTP handler и scheduler получают доступ только через общий
+  `std::timed_mutex`.
+- В `RaftCluster` каждый узел имеет отдельный mutex; transport callbacks,
+  scheduler tick и наблюдение роли сериализуются этим mutex.
+- Scheduler измеряет прошедшее время через `steady_clock`, а не предполагает,
+  что RPC/disk/lock операции всегда занимают ровно один tick.
+- `TcpTransport` регистрирует accepted socket до чтения frame, задаёт socket
+  deadlines и synchronously joins client threads при stop.
+
+Ограничения:
+
+- исходящие RPC в process runtime пока выполняются под node mutex;
+- stale response context и полное выведение RPC из state mutex относятся к
+  следующему R5-подэтапу;
+- TSAN в текущем окружении блокируется `unexpected memory mapping`.
 
 ---
 
@@ -827,8 +867,8 @@ length-prefixed бинарного протокола. Сервер transport п
 - решение сохраняет HTTP handlers тонкими и не вводит URL-level redirect для
   внутренних Docker/loopback адресов.
 
-Ограничение: если follower не знает лидера, заголовок отсутствует; request ID
-и безопасная семантика повторения записи реализуются следующим отдельным этапом.
+Ограничение: если follower не знает лидера, заголовок отсутствует. Request ID
+и безопасная семантика повторения записи описаны в ADR-035.
 
 ---
 
@@ -850,6 +890,12 @@ length-prefixed бинарного протокола. Сервер transport п
   возвращает исходные `index` и success/conflict result;
 - одна операция клиента использует один identity на все retry, а новые
   логические операции получают новый request ID.
+- in-process `Client` также формирует свою session identity; копирование и
+  перемещение клиента запрещены, чтобы случайно не разделять счётчик identity.
+- collision одной identity с другим payload возвращает `InvalidRequest`, а не
+  исходный success; частичная identity также отклоняется.
+- внешний клиент принимает успешный write response только при наличии числового
+  `index`; malformed/partial response не считается success.
 
 Причины:
 
@@ -864,5 +910,178 @@ deduplication результата в Raft node, а не только в HTTP se
 - retry до commit переиспользует найденную в log entry и не добавляет вторую
   entry с тем же identity;
 - retention/compaction deduplication table пока не реализованы;
-- collision разных payload с одной identity не классифицируется отдельной
-  ошибкой.
+- collision разных payload с одной identity классифицируется как
+  `InvalidRequest`; retention/compaction deduplication table пока не реализованы.
+
+---
+
+# ADR-037 — Persistence ownership, explicit CAS presence и TSAN procedure
+
+Дата: 2026-11-26
+
+Статус: Принято для текущей учебной реализации.
+
+Решение:
+
+- `RaftPersistence` захватывает advisory exclusive lock-файл при создании
+  объекта и удерживает его до уничтожения владельца;
+- второй процесс не может одновременно открыть тот же snapshot для записи и
+  получает `PersistenceError`;
+- CAS и transaction read-set используют отдельный `expected_present`, поэтому
+  отсутствие ключа и существующее пустое значение не смешиваются;
+- TSAN запускается с `RAFTKV_ENABLE_TSAN=ON`, PRE_TEST GoogleTest discovery и
+  `setarch $(uname -m) -R` в окружении, где обычный запуск даёт
+  `unexpected memory mapping`;
+- shutdown `HttpServer` использует atomic listen fd и порядок
+  `running=false -> shutdown -> join accept thread -> close`.
+
+Причины:
+
+- lock lifetime нужен для защиты от двух владельцев одного snapshot path;
+- presence нельзя выводить из пустой строки, потому что empty является валидным
+  KV-значением;
+- workaround TSAN относится к ограничению ASLR/runtime среды, а не к логике
+  приложения;
+- порядок shutdown должен исключать гонку между accept-loop и закрытием fd.
+
+Ограничения:
+
+- advisory lock защищает процессы, которые используют тот же lock protocol;
+- автоматической migration старых snapshot formats нет;
+- TSAN покрывает unit/cluster tests, но длительный process soak и power-loss
+  testing остаются отдельными проверками.
+
+---
+
+# ADR-038 — Operation deadlines и readiness endpoint
+
+Дата: 2026-11-26
+
+Статус: Принято для текущей учебной реализации.
+
+Решение:
+
+- HTTP client, TCP RPC и HTTP request parsing используют monotonic absolute
+  deadline одной логической операции, включая connect, frame I/O и retry
+  backoff; отдельные socket timeouts не считаются общим budget.
+- Узел предоставляет `GET /ready`. Ответ `200` разрешён только текущему
+  leader после majority leadership probe; `/health` сохраняет более слабую
+  семантику доступности процесса.
+- Dashboard использует `/ready` для readiness и отдельно показывает
+  `reachable_majority`; доступность HTTP endpoints не объявляется quorum Raft.
+
+Причины:
+
+- timeout должен ограничивать всю клиентскую операцию, а не каждый syscall или
+  отдельную попытку retry;
+- наблюдаемость не должна выдавать сетевую доступность за подтверждённую
+  готовность к линейризуемым операциям;
+- явный endpoint позволяет dashboard не дублировать Raft-логику.
+
+Ограничения:
+
+- readiness является синхронным majority probe и не заменяет production
+  ReadIndex protocol;
+- длительный soak, power-loss testing, TLS/authentication и production
+  certification остаются за пределами учебного scope.
+
+---
+
+# ADR-039 — Process runtime synchronization and bounded RPC deadline
+
+Дата: 2026-11-26
+
+Статус: Принято для текущей учебной реализации.
+
+Решение:
+
+- Process runtime использует один обычный `std::mutex` для всех обращений к
+  `RaftNode` из scheduler, TCP callbacks и HTTP handler.
+- Исходящие RPC выполняются после освобождения node mutex; ответ повторно
+  применяется под mutex только после проверки актуального состояния узла.
+- Начальное наблюдаемое состояние узла читается под тем же mutex, что и runtime
+  loop.
+- TCP RPC создаёт один monotonic absolute deadline до применения link fault и
+  использует его для non-blocking connect, отправки frame, чтения response и
+  отправки response.
+
+Причины:
+
+- предыдущий `std::timed_mutex` давал небезопасные process TSAN diagnostics в
+  поддерживаемом сценарии и не был необходим после выноса исходящих RPC за
+  пределы критической секции;
+- один mutex делает ownership Raft state явным и устраняет гонки между callback,
+  scheduler и наблюдением состояния;
+- единый RPC budget не позволяет connect, link delay или отдельному frame этапу
+  превысить timeout всей операции.
+
+Ограничения:
+
+- in-process `Client` вызывает `KvService` синхронно и не может прервать уже
+  начатый вызов; его timeout ограничивает retry loop, но не отменяет произвольный
+  пользовательский callback;
+- это bounded учебная синхронизация, а не production connection pool или
+  полноценный cancellable RPC runtime.
+
+---
+
+# ADR-040 — Service RPC выполняется вне runtime mutex
+
+Дата: 2026-11-26
+
+Статус: Принято для текущей учебной реализации.
+
+Решение:
+
+- `KvService`, подключённый к process runtime, получает указатель на общий
+  `node_mutex`;
+- чтение/изменение Raft state выполняется под этим mutex;
+- формирование `AppendEntries` и применение ответа выполняются под mutex, но
+  сам исходящий TCP RPC выполняется без mutex;
+- read barrier, readiness probe и запись используют тот же двухфазный шаблон;
+- `HttpClient` защищает общий leader hint и request-id counter отдельным mutex.
+
+Причина:
+
+Медленный или недоступный peer не должен блокировать scheduler, входящие RPC
+callbacks и другие локальные операции узла на время сетевого timeout.
+
+Ограничения:
+
+- операции одного `KvService` остаются последовательно сериализованными;
+- ответы RPC повторно проверяются по текущей роли и term через существующие
+  `RaftNode` методы;
+- это не полноценный asynchronous connection pool.
+
+---
+
+# ADR-041 — Dashboard status DTO и bounded diagnostic history
+
+Дата: 2026-11-26
+
+Статус: Принято для текущей учебной реализации.
+
+Решение:
+
+- dashboard backend разбирает `/status` в типизированный `NodeStatus` и
+  сериализует только валидированные поля;
+- `/ready` запрашивается только у выбранного узла-лидера, а не у каждого узла;
+- frontend показывает replication lag как разницу между log index лидера и
+  log index конкретного узла;
+- `applied_entries_` ограничивается `kMaxAppliedHistoryEntries` как
+  диагностическая история;
+- `apply_results_` и `applied_request_results_` не ограничиваются до
+  реализации compaction, поскольку их удаление может нарушить deduplication
+  повторной committed-команды.
+
+Причина:
+
+Substring-проверки dashboard не обеспечивали проверку типов и могли ошибочно
+принять некорректный payload. Проверка readiness каждого узла создавала лишние
+RPC. Локальный `last_log_index - commit_index` не является replication lag.
+
+Ограничения:
+
+- parser рассчитан на текущий плоский `/status` DTO, а не на общий JSON parser;
+- полная bounded memory policy для Raft log и deduplication требует compaction
+  или InstallSnapshot и остаётся вне текущего учебного scope.

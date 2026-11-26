@@ -6,11 +6,14 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <array>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <fcntl.h>
 
 namespace raftkv {
 namespace {
@@ -54,6 +57,8 @@ sockaddr_in resolve_endpoint(const TcpEndpoint& endpoint) {
 
 constexpr std::uint8_t kRequestVote = 1;
 constexpr std::uint8_t kAppendEntries = 2;
+constexpr std::uint32_t kMaxFrameSize = static_cast<std::uint32_t>(kMaxRpcFrameSize);
+constexpr std::uint32_t kMaxEntriesPerFrame = 256;
 
 void append_u64(std::vector<std::uint8_t>& data, std::uint64_t value) {
     for (int shift = 56; shift >= 0; shift -= 8) {
@@ -124,21 +129,45 @@ std::vector<std::uint8_t> encode_append_entries(const AppendEntriesRequest& requ
     append_string(payload, entry.command.expected_value);
         append_string(payload, entry.command.request_identity.client_id);
         append_string(payload, entry.command.request_identity.request_id);
+        payload.push_back(entry.command.expected_present ? 1 : 0);
         append_u32(payload, static_cast<std::uint32_t>(entry.command.transaction_operations.size()));
         for (const auto& operation : entry.command.transaction_operations) {
             payload.push_back(static_cast<std::uint8_t>(operation.type));
             append_string(payload, operation.key);
             append_string(payload, operation.value);
             append_string(payload, operation.expected_value);
+            payload.push_back(operation.expected_present ? 1 : 0);
+        }
+        append_u32(payload, static_cast<std::uint32_t>(entry.command.transaction_read_set.size()));
+        for (const auto& dependency : entry.command.transaction_read_set) {
+            append_string(payload, dependency.key);
+        append_string(payload, dependency.expected_value);
+        payload.push_back(dependency.expected_present ? 1 : 0);
         }
     }
     append_u64(payload, request.leader_commit);
     return payload;
 }
 
-void write_all(int fd, const void* buffer, std::size_t size) {
+using Deadline = std::chrono::steady_clock::time_point;
+
+int remaining_ms(Deadline deadline) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    return remaining <= 0 ? 0 : static_cast<int>(std::min<std::int64_t>(remaining, 60000));
+}
+
+void wait_for_io(int fd, short events, Deadline deadline) {
+    pollfd descriptor{fd, events, 0};
+    const auto result = ::poll(&descriptor, 1, remaining_ms(deadline));
+    if (result <= 0) throw TransportError(result == 0 ? "RPC deadline expired" : std::strerror(errno));
+    if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) throw TransportError("RPC socket closed");
+}
+
+void write_all(int fd, const void* buffer, std::size_t size, Deadline deadline) {
     const auto* bytes = static_cast<const std::uint8_t*>(buffer);
     while (size != 0) {
+        wait_for_io(fd, POLLOUT, deadline);
         const auto written = ::send(fd, bytes, size, MSG_NOSIGNAL);
         if (written <= 0) throw TransportError(std::strerror(errno));
         bytes += written;
@@ -146,9 +175,10 @@ void write_all(int fd, const void* buffer, std::size_t size) {
     }
 }
 
-void read_all(int fd, void* buffer, std::size_t size) {
+void read_all(int fd, void* buffer, std::size_t size, Deadline deadline) {
     auto* bytes = static_cast<std::uint8_t*>(buffer);
     while (size != 0) {
+        wait_for_io(fd, POLLIN, deadline);
         const auto received = ::recv(fd, bytes, size, 0);
         if (received <= 0) throw TransportError(received == 0 ? "connection closed" : std::strerror(errno));
         bytes += received;
@@ -156,19 +186,19 @@ void read_all(int fd, void* buffer, std::size_t size) {
     }
 }
 
-std::vector<std::uint8_t> request(int fd, const std::vector<std::uint8_t>& payload) {
+std::vector<std::uint8_t> request(int fd, const std::vector<std::uint8_t>& payload, Deadline deadline) {
     const auto size = static_cast<std::uint32_t>(payload.size());
     std::array<std::uint8_t, 4> header{
         static_cast<std::uint8_t>(size >> 24), static_cast<std::uint8_t>(size >> 16),
         static_cast<std::uint8_t>(size >> 8), static_cast<std::uint8_t>(size)};
-    write_all(fd, header.data(), header.size());
-    write_all(fd, payload.data(), payload.size());
-    read_all(fd, header.data(), header.size());
+    write_all(fd, header.data(), header.size(), deadline);
+    write_all(fd, payload.data(), payload.size(), deadline);
+    read_all(fd, header.data(), header.size(), deadline);
     const auto response_size = (static_cast<std::uint32_t>(header[0]) << 24) |
         (static_cast<std::uint32_t>(header[1]) << 16) | (static_cast<std::uint32_t>(header[2]) << 8) | header[3];
-    if (response_size > 1024 * 1024) throw TransportError("RPC response is too large");
+    if (response_size > kMaxFrameSize) throw TransportError("RPC response is too large");
     std::vector<std::uint8_t> response(response_size);
-    read_all(fd, response.data(), response.size());
+    read_all(fd, response.data(), response.size(), deadline);
     return response;
 }
 
@@ -178,15 +208,15 @@ std::pair<Term, bool> decode_response(const std::vector<std::uint8_t>& response)
     return {read_u64(response, offset), response[offset] != 0};
 }
 
-void send_response(int fd, Term term, bool success) {
+void send_response(int fd, Term term, bool success, Deadline deadline) {
     std::vector<std::uint8_t> payload{0};
     append_u64(payload, term);
     payload.push_back(success ? 1 : 0);
     const auto size = static_cast<std::uint32_t>(payload.size());
     const std::array<std::uint8_t, 4> header{static_cast<std::uint8_t>(size >> 24), static_cast<std::uint8_t>(size >> 16),
         static_cast<std::uint8_t>(size >> 8), static_cast<std::uint8_t>(size)};
-    write_all(fd, header.data(), header.size());
-    write_all(fd, payload.data(), payload.size());
+    write_all(fd, header.data(), header.size(), deadline);
+    write_all(fd, payload.data(), payload.size(), deadline);
 }
 
 } // namespace
@@ -201,33 +231,36 @@ void TcpTransport::set_request_vote_handler(RequestVoteHandler handler) { reques
 void TcpTransport::set_append_entries_handler(AppendEntriesHandler handler) { append_entries_handler_ = std::move(handler); }
 
 void TcpTransport::start() {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (running_.exchange(true)) return;
     try {
-        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_fd_ < 0) throw TransportError(std::strerror(errno));
+        const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        listen_fd_.store(listen_fd, std::memory_order_release);
+        if (listen_fd < 0) throw TransportError(std::strerror(errno));
         int reuse = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(endpoint_.port);
         if (::inet_pton(AF_INET, endpoint_.host.c_str(), &address.sin_addr) != 1) {
             throw TransportError("invalid IPv4 address");
         }
-        if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
             throw TransportError(std::strerror(errno));
         }
-        if (::listen(listen_fd_, 16) < 0) throw TransportError(std::strerror(errno));
+        if (::listen(listen_fd, 16) < 0) throw TransportError(std::strerror(errno));
         sockaddr_in bound{};
         socklen_t length = sizeof(bound);
-        if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &length) < 0) {
+        if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound), &length) < 0) {
             throw TransportError(std::strerror(errno));
         }
         bound_port_ = ntohs(bound.sin_port);
+        client_threads_.reserve(128);
         accept_thread_ = std::thread(&TcpTransport::accept_loop, this);
     } catch (...) {
-        if (listen_fd_ >= 0) {
-            ::close(listen_fd_);
-            listen_fd_ = -1;
+        const auto failed_fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (failed_fd >= 0) {
+            ::close(failed_fd);
         }
         running_.store(false);
         throw;
@@ -235,16 +268,29 @@ void TcpTransport::start() {
 }
 
 void TcpTransport::stop() {
+    std::unique_lock lifecycle_lock(lifecycle_mutex_);
     if (!running_.exchange(false)) return;
-    ::shutdown(listen_fd_, SHUT_RDWR);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+    const auto listen_fd = listen_fd_.load(std::memory_order_acquire);
+    if (listen_fd >= 0) {
+        ::shutdown(listen_fd, SHUT_RDWR);
+    }
     if (accept_thread_.joinable()) accept_thread_.join();
+    listen_fd_.store(-1, std::memory_order_release);
+    if (listen_fd >= 0) ::close(listen_fd);
+    {
+        std::lock_guard lock(clients_mutex_);
+        for (const auto client : client_fds_) ::shutdown(client, SHUT_RDWR);
+    }
+    for (auto& worker : client_threads_) {
+        if (worker.thread.joinable()) worker.thread.join();
+    }
+    client_threads_.clear();
 }
 
 std::uint16_t TcpTransport::port() const noexcept { return bound_port_; }
 
 void TcpTransport::set_peer_endpoint(NodeId peer, TcpEndpoint endpoint) {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
     peers_[peer] = std::move(endpoint);
 }
 
@@ -261,7 +307,7 @@ void TcpTransport::set_link_delay(NodeId peer, std::chrono::milliseconds delay) 
     link_faults_[peer].delay = delay;
 }
 
-void TcpTransport::apply_link_fault(NodeId peer) const {
+void TcpTransport::apply_link_fault(NodeId peer, std::chrono::steady_clock::time_point deadline) const {
     LinkFault fault;
     {
         std::lock_guard lock(link_faults_mutex_);
@@ -269,62 +315,117 @@ void TcpTransport::apply_link_fault(NodeId peer) const {
         if (found != link_faults_.end()) fault = found->second;
     }
     if (fault.blocked) throw TransportError("link blocked by test fault");
-    if (fault.delay > std::chrono::milliseconds::zero()) std::this_thread::sleep_for(fault.delay);
+    if (fault.delay > std::chrono::milliseconds::zero()) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::milliseconds::zero() || fault.delay > remaining)
+            throw TransportError("RPC deadline expired");
+        std::this_thread::sleep_for(fault.delay);
+    }
 }
 
 RequestVoteResponse TcpTransport::send_request_vote(NodeId target, const RequestVoteRequest& value) {
-    apply_link_fault(target);
-    const auto peer = peers_.find(target);
-    if (peer == peers_.end()) throw TransportError("unknown peer");
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    apply_link_fault(target, deadline);
+    std::optional<TcpEndpoint> endpoint;
+    {
+        std::lock_guard lock(lifecycle_mutex_);
+        const auto peer = peers_.find(target);
+        if (peer != peers_.end()) endpoint = peer->second;
+    }
+    if (!endpoint.has_value()) throw TransportError("unknown peer");
     UniqueSocket socket_fd(::socket(AF_INET, SOCK_STREAM, 0));
     if (socket_fd.get() < 0) throw TransportError(std::strerror(errno));
     const int fd = socket_fd.get();
     timeval timeout{static_cast<long>(timeout_.count() / 1000), static_cast<long>((timeout_.count() % 1000) * 1000)};
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    auto address = resolve_endpoint(peer->second);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+    auto address = resolve_endpoint(endpoint.value());
+    const auto flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) throw TransportError(std::strerror(errno));
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 && errno != EINPROGRESS)
         throw TransportError(std::strerror(errno));
-    }
-    const auto response = request(fd, encode_request_vote(value));
+    wait_for_io(fd, POLLOUT, deadline);
+    int socket_error = 0; socklen_t socket_error_size = sizeof(socket_error);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size) != 0 || socket_error != 0)
+        throw TransportError(socket_error == 0 ? std::strerror(errno) : std::strerror(socket_error));
+    ::fcntl(fd, F_SETFL, flags);
+    const auto response = request(fd, encode_request_vote(value), deadline);
     const auto decoded = decode_response(response);
     return RequestVoteResponse{.term = decoded.first, .vote_granted = decoded.second};
 }
 
 AppendEntriesResponse TcpTransport::send_append_entries(NodeId target, const AppendEntriesRequest& value) {
-    apply_link_fault(target);
-    const auto peer = peers_.find(target);
-    if (peer == peers_.end()) throw TransportError("unknown peer");
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    apply_link_fault(target, deadline);
+    std::optional<TcpEndpoint> endpoint;
+    {
+        std::lock_guard lock(lifecycle_mutex_);
+        const auto peer = peers_.find(target);
+        if (peer != peers_.end()) endpoint = peer->second;
+    }
+    if (!endpoint.has_value()) throw TransportError("unknown peer");
     UniqueSocket socket_fd(::socket(AF_INET, SOCK_STREAM, 0));
     if (socket_fd.get() < 0) throw TransportError(std::strerror(errno));
     const int fd = socket_fd.get();
-    auto address = resolve_endpoint(peer->second);
+    auto address = resolve_endpoint(endpoint.value());
     timeval timeout{static_cast<long>(timeout_.count() / 1000), static_cast<long>((timeout_.count() % 1000) * 1000)};
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+    const auto flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) throw TransportError(std::strerror(errno));
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 && errno != EINPROGRESS)
         throw TransportError(std::strerror(errno));
-    }
-    const auto response = request(fd, encode_append_entries(value));
+    wait_for_io(fd, POLLOUT, deadline);
+    int socket_error = 0; socklen_t socket_error_size = sizeof(socket_error);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size) != 0 || socket_error != 0)
+        throw TransportError(socket_error == 0 ? std::strerror(errno) : std::strerror(socket_error));
+    ::fcntl(fd, F_SETFL, flags);
+    const auto response = request(fd, encode_append_entries(value), deadline);
     const auto decoded = decode_response(response);
     return AppendEntriesResponse{.term = decoded.first, .success = decoded.second};
 }
 
 void TcpTransport::accept_loop() {
     while (running_) {
-        const int client = ::accept(listen_fd_, nullptr, nullptr);
+        reap_finished_clients();
+        const int listen_fd = listen_fd_.load(std::memory_order_acquire);
+        const int client = listen_fd >= 0 ? ::accept(listen_fd, nullptr, nullptr) : -1;
         if (client < 0) continue;
+        if (!running_) {
+            ::shutdown(client, SHUT_RDWR);
+            ::close(client);
+            break;
+        }
+        {
+            std::lock_guard lock(clients_mutex_);
+            if (client_fds_.size() >= 128) {
+                ::shutdown(client, SHUT_RDWR);
+                ::close(client);
+                continue;
+            }
+            client_fds_.insert(client);
+        }
+        auto done = std::make_shared<std::atomic<bool>>(false);
         try {
-            std::array<std::uint8_t, 4> header{}; read_all(client, header.data(), header.size());
+        client_threads_.push_back({std::thread([this, client, done] {
+            timeval timeout{static_cast<long>(timeout_.count() / 1000),
+                            static_cast<long>((timeout_.count() % 1000) * 1000)};
+            ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            try {
+            std::array<std::uint8_t, 4> header{};
+            const auto deadline = std::chrono::steady_clock::now() + timeout_;
+            read_all(client, header.data(), header.size(), deadline);
             const auto size = (static_cast<std::uint32_t>(header[0]) << 24) | (static_cast<std::uint32_t>(header[1]) << 16) |
                 (static_cast<std::uint32_t>(header[2]) << 8) | header[3];
-            if (size > 1024 * 1024) throw TransportError("RPC request is too large");
-            std::vector<std::uint8_t> payload(size); read_all(client, payload.data(), payload.size());
+            if (size == 0 || size > kMaxFrameSize) throw TransportError("RPC request is too large");
+            std::vector<std::uint8_t> payload(size); read_all(client, payload.data(), payload.size(), deadline);
             std::size_t offset = 1;
             if (payload.empty()) throw TransportError("empty RPC request");
             if (payload[0] == kRequestVote && request_vote_handler_) {
                 const RequestVoteRequest request{read_u64(payload, offset), read_u32(payload, offset), read_u64(payload, offset), read_u64(payload, offset)};
-                const auto response = request_vote_handler_(request); send_response(client, response.term, response.vote_granted);
+                if (offset != payload.size()) throw TransportError("trailing RPC payload");
+                 const auto response = request_vote_handler_(request); send_response(client, response.term, response.vote_granted, deadline);
             } else if (payload[0] == kAppendEntries && append_entries_handler_) {
                 AppendEntriesRequest request{
                     .term = read_u64(payload, offset),
@@ -334,35 +435,85 @@ void TcpTransport::accept_loop() {
                     .entries = {},
                     .leader_commit = 0};
                 const auto entry_count = read_u32(payload, offset);
-                if (entry_count > 10000) throw TransportError("too many log entries");
+                if (entry_count > kMaxEntriesPerFrame) throw TransportError("too many log entries");
                 request.entries.reserve(entry_count);
                 for (std::uint32_t index = 0; index < entry_count; ++index) {
                     request.entries.push_back(LogEntry{
                         .term = read_u64(payload, offset),
                         .index = read_u64(payload, offset),
                         .command = Command{
-                            .type = static_cast<CommandType>(payload.at(offset++)),
+                            .type = [&] {
+                                const auto type = payload.at(offset++);
+                                if (type > static_cast<std::uint8_t>(CommandType::Noop))
+                                    throw TransportError("invalid command type");
+                                return static_cast<CommandType>(type);
+                            }(),
                             .key = read_string(payload, offset),
                             .value = read_string(payload, offset),
                              .expected_value = read_string(payload, offset),
                              .transaction_operations = {},
-                             .request_identity = {read_string(payload, offset), read_string(payload, offset)}}});
+                              .request_identity = {read_string(payload, offset), read_string(payload, offset)},
+                              .expected_present = payload.at(offset++) != 0}});
                     const auto operation_count = read_u32(payload, offset);
                     if (operation_count > 10000) throw TransportError("too many transaction operations");
                     request.entries.back().command.transaction_operations.reserve(operation_count);
                     for (std::uint32_t operation_index = 0; operation_index < operation_count; ++operation_index) {
                         request.entries.back().command.transaction_operations.push_back({
-                            .type = static_cast<CommandType>(payload.at(offset++)),
+                            .type = [&] {
+                                const auto type = payload.at(offset++);
+                                if (type > static_cast<std::uint8_t>(CommandType::Delete))
+                                    throw TransportError("invalid transaction operation type");
+                                return static_cast<CommandType>(type);
+                            }(),
                             .key = read_string(payload, offset),
                             .value = read_string(payload, offset),
-                            .expected_value = read_string(payload, offset)});
+                             .expected_value = read_string(payload, offset),
+                             .expected_present = payload.at(offset++) != 0});
+                    }
+                    const auto read_count = read_u32(payload, offset);
+                    if (request.entries.back().command.type == CommandType::TransactionCommit) {
+                        if (read_count > 10000) throw TransportError("too many transaction read dependencies");
+                        for (std::uint32_t read_index = 0; read_index < read_count; ++read_index) {
+                            request.entries.back().command.transaction_read_set.push_back({
+                                 CommandType::Put, read_string(payload, offset), {}, read_string(payload, offset),
+                                 payload.at(offset++) != 0});
+                        }
+                    } else if (read_count != 0) {
+                        throw TransportError("read set on non-transaction command");
                     }
                 }
                 request.leader_commit = read_u64(payload, offset);
-                const auto response = append_entries_handler_(request); send_response(client, response.term, response.success);
+                if (offset != payload.size()) throw TransportError("trailing RPC payload");
+                 const auto response = append_entries_handler_(request); send_response(client, response.term, response.success, deadline);
             } else throw TransportError("unsupported RPC request");
-        } catch (...) { ::shutdown(client, SHUT_RDWR); }
-        ::close(client);
+            } catch (...) { ::shutdown(client, SHUT_RDWR); }
+            {
+                std::lock_guard lock(clients_mutex_);
+                client_fds_.erase(client);
+            }
+            ::close(client);
+            done->store(true, std::memory_order_release);
+        }), done});
+        } catch (...) {
+            ::shutdown(client, SHUT_RDWR);
+            ::close(client);
+            std::lock_guard lock(clients_mutex_);
+            client_fds_.erase(client);
+            // Keep the accept loop alive if the OS refuses a new worker.
+            if (!running_) break;
+        }
+    }
+
+}
+
+void TcpTransport::reap_finished_clients() {
+    for (auto iterator = client_threads_.begin(); iterator != client_threads_.end();) {
+        if (!iterator->done->load(std::memory_order_acquire)) {
+            ++iterator;
+            continue;
+        }
+        if (iterator->thread.joinable()) iterator->thread.join();
+        iterator = client_threads_.erase(iterator);
     }
 }
 

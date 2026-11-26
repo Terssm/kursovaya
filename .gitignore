@@ -3,3 +3,5 @@ build/
 compile_commands.json
 dashboard/node_modules/
 dashboard/dist/
+__pycache__/
+*.pyc

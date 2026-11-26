@@ -11,6 +11,10 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <set>
+#include <vector>
+#include <memory>
+#include <optional>
 
 namespace raftkv {
 
@@ -62,10 +66,18 @@ private:
     std::chrono::milliseconds timeout_;
     RequestVoteHandler request_vote_handler_;
     AppendEntriesHandler append_entries_handler_;
-    int listen_fd_{-1};
+    std::atomic<int> listen_fd_{-1};
     std::uint16_t bound_port_{0};
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
+    std::mutex clients_mutex_;
+    std::set<int> client_fds_;
+    struct ClientWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<ClientWorker> client_threads_;
+    mutable std::mutex lifecycle_mutex_;
     struct LinkFault {
         bool blocked{false};
         std::chrono::milliseconds delay{0};
@@ -74,7 +86,8 @@ private:
     mutable std::mutex link_faults_mutex_;
 
     void accept_loop();
-    void apply_link_fault(NodeId peer) const;
+    void reap_finished_clients();
+    void apply_link_fault(NodeId peer, std::chrono::steady_clock::time_point deadline) const;
 };
 
 } // namespace raftkv

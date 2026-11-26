@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <memory>
 
 namespace raftkv {
 
@@ -47,15 +48,22 @@ private:
     std::uint16_t port_{0};
     Handler handler_;
     StreamHandler stream_handler_;
-    int listen_fd_{-1};
+    std::atomic<int> listen_fd_{-1};
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
     std::mutex clients_mutex_;
     std::set<int> client_fds_;
-    std::vector<std::thread> client_threads_;
+    struct Worker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<Worker> client_threads_;
+    mutable std::mutex workers_mutex_;
+    mutable std::mutex lifecycle_mutex_;
 
     void accept_loop();
     void handle_client(int client);
+    void reap_finished_workers();
 };
 
 } // namespace raftkv

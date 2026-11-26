@@ -22,6 +22,10 @@ type ClusterNode = {
 type ClusterPayload = {
   leader_id: number | null;
   nodes: ClusterNode[];
+  healthy_count: number;
+  quorum: boolean;
+  reachable_majority?: boolean;
+  ready: boolean;
 };
 
 type MetricsPayload = {
@@ -67,9 +71,10 @@ function App() {
   }, []);
 
   const nodes = cluster?.nodes ?? [];
-  const healthy = nodes.filter((node) => node.healthy).length;
+  const healthy = cluster?.healthy_count ?? nodes.filter((node) => node.healthy).length;
   const maxTerm = Math.max(0, ...nodes.map((node) => node.status?.term ?? 0));
   const committed = Math.max(0, ...nodes.map((node) => node.status?.commit_index ?? 0));
+  const leaderLogIndex = nodes.find((node) => node.node_id === cluster?.leader_id)?.status?.last_log_index ?? 0;
 
   return (
     <main className="shell">
@@ -93,8 +98,8 @@ function App() {
       {error && <div className="alert"><strong>Соединение потеряно.</strong> {error}<span>Повторное подключение выполняется автоматически.</span></div>}
 
       <section className="summary-grid">
-        <Metric label="Состояние кластера" value={`${healthy}/${nodes.length || "-"}`} detail={healthy === nodes.length && nodes.length > 0 ? "Все узлы отвечают" : "Ожидание большинства"} accent="mint" />
-        <Metric label="Текущий лидер" value={cluster?.leader_id == null ? "--" : `УЗЕЛ ${cluster.leader_id}`} detail={cluster?.leader_id == null ? "Лидер не найден" : "Подтверждён большинством"} accent="amber" />
+         <Metric label="Состояние кластера" value={`${healthy}/${nodes.length || "-"}`} detail={cluster?.quorum ? "Большинство доступно" : "Quorum отсутствует"} accent="mint" />
+          <Metric label="Текущий лидер" value={cluster?.leader_id == null ? "--" : `УЗЕЛ ${cluster.leader_id}`} detail={cluster?.ready ? "Готовность подтверждена" : "Готовность не подтверждена monitoring API"} accent="amber" />
         <Metric label="Максимальный term" value={String(maxTerm)} detail="Среди доступных узлов" accent="blue" />
         <Metric label="Индекс commit" value={String(committed)} detail="Последняя подтверждённая запись" accent="pink" />
       </section>
@@ -109,7 +114,7 @@ function App() {
 
       <section className="section-heading"><div><p className="eyebrow">Топология</p><h2>Состояние узлов</h2></div><span className="node-count">УЗЛОВ: {nodes.length}</span></section>
       <section className="node-grid">
-        {nodes.length === 0 ? <div className="empty">Данные об узлах пока не получены.</div> : nodes.map((node) => <NodeCard key={node.node_id} node={node} isLeader={cluster?.leader_id === node.node_id} />)}
+        {nodes.length === 0 ? <div className="empty">Данные об узлах пока не получены.</div> : nodes.map((node) => <NodeCard key={node.node_id} node={node} isLeader={cluster?.leader_id === node.node_id} leaderLogIndex={leaderLogIndex} />)}
       </section>
       <footer><span>RAFT KV-ХРАНИЛИЩЕ</span><span>Слой мониторинга · только чтение</span></footer>
     </main>
@@ -123,17 +128,18 @@ function Metric({ label, value, detail, accent }: { label: string; value: string
 function formatMetric(value: number | undefined): string { return value == null ? "--" : value.toLocaleString(); }
 function formatLatency(value: number | undefined): string { return value == null ? "--" : value >= 1000 ? `${(value / 1000).toFixed(1)} ms` : `${value} us`; }
 
-function NodeCard({ node, isLeader }: { node: ClusterNode; isLeader: boolean }) {
+function NodeCard({ node, isLeader, leaderLogIndex }: { node: ClusterNode; isLeader: boolean; leaderLogIndex: number }) {
   const status = node.status;
   const role = status?.role ?? "Unavailable";
   const displayedRole = roleLabel(role);
-  const lag = status ? Math.max(0, status.last_log_index - status.commit_index) : 0;
+  const lag = status ? Math.max(0, leaderLogIndex - status.last_log_index) : 0;
+  const applyLag = status ? Math.max(0, status.commit_index - status.last_applied) : 0;
   return <article className={`node-card ${isLeader ? "leader" : ""} ${node.healthy ? "" : "unhealthy"}`}>
     <div className="card-top"><div className="node-name"><span className={`node-dot ${node.healthy ? "up" : "down"}`} />УЗЕЛ {node.node_id}</div>{isLeader && <span className="leader-tag">ЛИДЕР</span>}</div>
     <div className="role-row"><span className={`role role-${role.toLowerCase()}`}>{displayedRole}</span><span className="health-text">{node.healthy ? "На связи" : "Недоступен"}</span></div>
     {status ? <>
        <div className="telemetry"><DataPoint label="TERM" value={status.term} /><DataPoint label="COMMIT" value={status.commit_index} /><DataPoint label="APPLIED" value={status.last_applied} /><DataPoint label="ИНДЕКС LOG" value={status.last_log_index} /></div>
-       <div className="replication"><div><span>Прогресс репликации</span><strong>{lag === 0 ? "Синхронизирован" : `Отставание: ${lag}`}</strong></div><div className="bar"><i style={{ width: `${status.last_log_index ? Math.min(100, (status.commit_index / status.last_log_index) * 100) : 100}%` }} /></div></div>
+         <div className="replication"><div><span>Отставание от лидера</span><strong>{lag === 0 ? "Синхронизирован" : `Log lag: ${lag}`}</strong></div><div className="bar"><i style={{ width: `${leaderLogIndex ? Math.min(100, (status.last_log_index / leaderLogIndex) * 100) : 100}%` }} /></div><small>{applyLag ? `Apply lag: ${applyLag}` : "Apply синхронизирован"}</small></div>
      </> : <div className="unavailable-copy">Узел не вернул данные о состоянии.</div>}
   </article>;
 }

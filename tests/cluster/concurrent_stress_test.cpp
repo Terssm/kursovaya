@@ -3,6 +3,8 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <future>
+#include <mutex>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -20,6 +22,29 @@ public:
     AppendEntriesResponse send_append_entries(NodeId, const AppendEntriesRequest&) override {
         return {.term = 1, .success = true};
     }
+};
+
+class BlockingTransport final : public Transport {
+private:
+    std::promise<void> release_promise;
+
+public:
+    std::promise<void> entered;
+    std::shared_future<void> release;
+
+    BlockingTransport() : release(release_promise.get_future().share()) {}
+
+    RequestVoteResponse send_request_vote(NodeId, const RequestVoteRequest&) override {
+        return {.term = 1, .vote_granted = true};
+    }
+
+    AppendEntriesResponse send_append_entries(NodeId, const AppendEntriesRequest&) override {
+        entered.set_value();
+        release.wait();
+        return {.term = 1, .success = true};
+    }
+
+    void unblock() { release_promise.set_value(); }
 };
 
 void make_leader(RaftNode& node) {
@@ -98,7 +123,7 @@ TEST(ConcurrentStress, ParallelCasOperationsRemainIdempotent) {
                     "stress-cas-client-" + std::to_string(thread),
                     "cas-" + std::to_string(operation)};
                 const auto first = service.compare_and_set(key, "", "value", identity);
-                const auto retry = service.compare_and_set(key, "", "different", identity);
+                const auto retry = service.compare_and_set(key, "", "value", identity);
                 if (first.ok() && retry.ok() && first.index == retry.index) ++successful_cas;
             }
         });
@@ -107,4 +132,66 @@ TEST(ConcurrentStress, ParallelCasOperationsRemainIdempotent) {
 
     EXPECT_EQ(successful_cas.load(), thread_count * operations_per_thread);
     EXPECT_EQ(storage.size(), static_cast<std::size_t>(thread_count * operations_per_thread));
+}
+
+TEST(ConcurrentStress, ConcurrentReadWriteHistoryReturnsCommittedValues) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    SuccessfulTransport transport;
+    make_leader(raft);
+    KvService service(raft, transport, storage);
+
+    std::atomic<bool> writer_done{false};
+    std::atomic<int> invalid_reads{0};
+    std::thread writer([&] {
+        for (int index = 0; index < 100; ++index) {
+            const auto result = service.put("history-key", std::to_string(index),
+                                            {"history-writer", std::to_string(index)});
+            if (!result.ok()) ++invalid_reads;
+        }
+        writer_done = true;
+    });
+    std::thread reader([&] {
+        while (!writer_done.load() || !storage.contains("history-key")) {
+            const auto result = service.get("history-key");
+            if (!result.ok() || (result.value.has_value() && result.value.value() == "")) {
+                ++invalid_reads;
+            }
+        }
+    });
+
+    writer.join();
+    reader.join();
+    EXPECT_EQ(invalid_reads.load(), 0);
+    EXPECT_EQ(storage.get("history-key"), std::optional<std::string>{"99"});
+}
+
+TEST(ConcurrentStress, KvRpcDoesNotHoldRuntimeMutexWhileWaitingForPeer) {
+    RaftNode raft(1, {2});
+    InMemoryStorage storage;
+    KeyValueStateMachine state_machine(storage);
+    raft.attach_state_machine(state_machine);
+    BlockingTransport transport;
+    make_leader(raft);
+    std::mutex node_mutex;
+    KvService service(raft, transport, storage, &node_mutex);
+
+    std::promise<WriteResult> result_promise;
+    auto result_future = result_promise.get_future();
+    std::thread writer([&] {
+        result_promise.set_value(service.put("key", "value", {"client", "request"}));
+    });
+
+    transport.entered.get_future().wait();
+    auto callback = std::async(std::launch::async, [&node_mutex] {
+        std::lock_guard lock(node_mutex);
+        return true;
+    });
+    EXPECT_EQ(callback.wait_for(std::chrono::milliseconds{200}), std::future_status::ready);
+
+    transport.unblock();
+    writer.join();
+    EXPECT_TRUE(result_future.get().ok());
 }

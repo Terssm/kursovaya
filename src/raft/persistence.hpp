@@ -6,8 +6,11 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace raftkv {
+
+enum class PersistenceFailurePoint { None, FileSync, Rename, DirectorySync };
 
 struct PersistentState {
     Term current_term{0};
@@ -23,13 +26,20 @@ public:
 
 class RaftPersistence {
 public:
-    explicit RaftPersistence(std::filesystem::path path) : path_(std::move(path)) {}
+    explicit RaftPersistence(std::filesystem::path path);
+    ~RaftPersistence();
+
+    RaftPersistence(const RaftPersistence&) = delete;
+    RaftPersistence& operator=(const RaftPersistence&) = delete;
 
     PersistentState load() const;
     void save(const PersistentState& state) const;
+    void fail_next(PersistenceFailurePoint point) const noexcept;
 
 private:
     std::filesystem::path path_;
+    int lock_fd_{-1};
+    mutable PersistenceFailurePoint failure_point_{PersistenceFailurePoint::None};
 };
 
 } // namespace raftkv

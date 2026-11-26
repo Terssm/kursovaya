@@ -25,12 +25,16 @@ RaftCluster::RaftCluster(std::size_t node_count) {
     }
 
     for (auto& member_value : members_) {
+        const auto mutex = member_value.mutex;
+        auto* node = member_value.node.get();
         member_value.transport->set_request_vote_handler(
-            [node = member_value.node.get()](const RequestVoteRequest& request) {
+            [node, mutex](const RequestVoteRequest& request) {
+                std::lock_guard lock(*mutex);
                 return node->handle_request_vote(request);
             });
         member_value.transport->set_append_entries_handler(
-            [node = member_value.node.get()](const AppendEntriesRequest& request) {
+            [node, mutex](const AppendEntriesRequest& request) {
+                std::lock_guard lock(*mutex);
                 return node->handle_append_entries(request);
             });
         member_value.transport->start();
@@ -53,6 +57,7 @@ RaftCluster::~RaftCluster() {
 void RaftCluster::tick(std::chrono::milliseconds elapsed) {
     for (auto& member_value : members_) {
         if (!member_value.active) continue;
+        std::lock_guard lock(*member_value.mutex);
 
         if (const auto request = member_value.node->tick(elapsed); request.has_value()) {
             member_value.node->send_request_votes(*member_value.transport, request.value());
@@ -81,6 +86,7 @@ void RaftCluster::set_link_delay(NodeId from, NodeId to, std::chrono::millisecon
 
 std::optional<NodeId> RaftCluster::leader_id() const {
     for (const auto& member_value : members_) {
+        std::lock_guard lock(*member_value.mutex);
         if (member_value.active && member_value.node->role() == NodeRole::Leader) {
             return member_value.id;
         }

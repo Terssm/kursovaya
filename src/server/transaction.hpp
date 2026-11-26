@@ -4,7 +4,7 @@
 
 #include <string>
 #include <optional>
-#include <unordered_map>
+#include <map>
 #include <vector>
 
 namespace raftkv {
@@ -24,7 +24,7 @@ private:
     KvService& service_;
     bool active_{true};
     std::vector<TransactionOperation> operations_;
-    std::unordered_map<std::string, std::string> expected_values_;
+    std::map<std::string, std::pair<bool, std::string>> expected_values_;
     std::optional<ServiceError> pending_error_;
 };
 

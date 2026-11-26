@@ -2,6 +2,14 @@
 
 namespace raftkv {
 
+namespace {
+bool matches_expected(const Storage& storage, const TransactionOperation& operation) {
+    const auto current = storage.get(operation.key);
+    return current.has_value() == operation.expected_present &&
+        (!operation.expected_present || current.value() == operation.expected_value);
+}
+}
+
 ApplyResult KeyValueStateMachine::apply(const LogEntry& entry) {
     switch (entry.command.type) {
     case CommandType::Put:
@@ -11,14 +19,23 @@ ApplyResult KeyValueStateMachine::apply(const LogEntry& entry) {
         storage_.erase(entry.command.key);
         return {.success = true};
     case CommandType::CompareAndSet:
-        if (storage_.get(entry.command.key).value_or("") != entry.command.expected_value) {
-            return {.success = false};
+        {
+            const auto current = storage_.get(entry.command.key);
+            const bool matches = entry.command.expected_present
+                ? current.has_value() && current.value() == entry.command.expected_value
+                : !current.has_value();
+            if (!matches) return {.success = false};
         }
         storage_.put(entry.command.key, entry.command.value);
         return {.success = true};
     case CommandType::TransactionCommit: {
+        for (const auto& dependency : entry.command.transaction_read_set) {
+            if (!matches_expected(storage_, dependency)) {
+                return {.success = false};
+            }
+        }
         for (const auto& operation : entry.command.transaction_operations) {
-            if (storage_.get(operation.key).value_or("") != operation.expected_value) {
+            if (!matches_expected(storage_, operation)) {
                 return {.success = false};
             }
         }
@@ -28,6 +45,8 @@ ApplyResult KeyValueStateMachine::apply(const LogEntry& entry) {
         }
         return {.success = true};
     }
+    case CommandType::Noop:
+        return {.success = true};
     }
     return {.success = false};
 }

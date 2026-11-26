@@ -45,7 +45,8 @@ base="http://127.0.0.1:$((5600 + leader))"
 
 commit_status="$(curl -sS -o "${RUN_DIR}/commit.response" -w '%{http_code}' \
     -X POST -H 'Content-Type: application/json' \
-    -d '{"operations":[{"type":"put","key":"transaction-key","expected":"","value":"transaction-value"}]}' \
+    -H 'X-Client-Id: transaction-demo' -H 'X-Request-Id: transaction-1' \
+    -d '{"operations":[{"type":"put","key":"transaction-key","expected":"","value":"transaction-value"}],"read_set":[]}' \
     "${base}/transactions/commit")"
 [[ "${commit_status}" == 200 ]] || { printf 'Transaction commit returned HTTP %s\n' "${commit_status}" >&2; exit 1; }
 value="$(curl -sS --fail "${base}/kv/transaction-key")"

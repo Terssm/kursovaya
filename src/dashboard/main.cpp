@@ -1,5 +1,6 @@
 #include "network/http_server.hpp"
 #include "network/transport.hpp"
+#include "serialization/json.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -23,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unordered_map>
 
 namespace {
 
@@ -32,6 +34,16 @@ std::atomic<bool> stop_requested{false};
 void request_stop(int) noexcept { stop_requested.store(true); }
 
 struct NodeEndpoint { NodeId id{0}; TcpEndpoint endpoint; };
+
+struct NodeStatus {
+    NodeId node_id{0};
+    std::uint64_t term{0};
+    std::string role;
+    std::optional<NodeId> leader_id;
+    LogIndex commit_index{0};
+    LogIndex last_applied{0};
+    LogIndex last_log_index{0};
+};
 
 [[noreturn]] void usage_error(const std::string& message) {
     throw std::invalid_argument(message +
@@ -149,7 +161,9 @@ private:
     std::atomic<std::int64_t> max_poll_us_{0};
 };
 
-std::optional<std::string> fetch_status(const NodeEndpoint& node, DashboardMetrics& metrics) {
+std::optional<std::string> fetch_status(const NodeEndpoint& node, DashboardMetrics& metrics,
+                                        const char* path = "/status") {
+    constexpr std::size_t max_response_size = 256 * 1024;
     const auto started = std::chrono::steady_clock::now();
     const auto record_failure = [&metrics, started]() {
         metrics.record_node_poll(false,
@@ -182,7 +196,7 @@ std::optional<std::string> fetch_status(const NodeEndpoint& node, DashboardMetri
         record_failure();
         return std::nullopt;
     }
-    const std::string request = "GET /status HTTP/1.1\r\nHost: dashboard\r\nConnection: close\r\n\r\n";
+    const std::string request = std::string("GET ") + path + " HTTP/1.1\r\nHost: dashboard\r\nConnection: close\r\n\r\n";
     if (::send(socket.get(), request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size())) {
         record_failure();
         return std::nullopt;
@@ -190,25 +204,141 @@ std::optional<std::string> fetch_status(const NodeEndpoint& node, DashboardMetri
     std::string response;
     char buffer[2048];
     ssize_t received = 0;
-    while ((received = ::recv(socket.get(), buffer, sizeof(buffer), 0)) > 0) response.append(buffer, received);
+    while ((received = ::recv(socket.get(), buffer, sizeof(buffer), 0)) > 0) {
+        response.append(buffer, received);
+        if (response.size() > max_response_size) { record_failure(); return std::nullopt; }
+    }
+    const auto status_line_end = response.find("\r\n");
+    if (status_line_end == std::string::npos ||
+        (response.rfind("HTTP/1.1 200 ", 0) != 0 && response.rfind("HTTP/1.0 200 ", 0) != 0)) {
+        record_failure();
+        return std::nullopt;
+    }
     const auto separator = response.find("\r\n\r\n");
     if (separator == std::string::npos) { record_failure(); return std::nullopt; }
+    const auto body = response.substr(separator + 4);
+    std::istringstream headers(response.substr(0, separator));
+    std::string line;
+    std::optional<std::size_t> declared_length;
+    while (std::getline(headers, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        auto name = line.substr(0, colon);
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        if (name != "content-length") continue;
+        try {
+            const auto raw = line.substr(colon + 1);
+            const auto first = raw.find_first_not_of(" \t");
+            const auto last = raw.find_last_not_of(" \t");
+            if (first == std::string::npos || last == std::string::npos) throw std::invalid_argument("empty length");
+            const auto text = raw.substr(first, last - first + 1);
+            if (text.find_first_not_of("0123456789") != std::string::npos) throw std::invalid_argument("invalid length");
+            std::size_t consumed = 0;
+            const auto value = std::stoull(text, &consumed);
+            if (consumed != text.size() || value > max_response_size) throw std::invalid_argument("invalid length");
+            if (value > std::numeric_limits<std::size_t>::max()) throw std::invalid_argument("length overflow");
+            const auto parsed = static_cast<std::size_t>(value);
+            if (declared_length.has_value() && declared_length.value() != parsed) throw std::invalid_argument("conflicting length");
+            declared_length = parsed;
+        } catch (...) { record_failure(); return std::nullopt; }
+    }
+    if (!declared_length.has_value() || declared_length.value() != body.size()) { record_failure(); return std::nullopt; }
+    if (std::string(path) == "/status") {
+        // Validation is performed by parse_status below before the payload is
+        // embedded into the dashboard response.
+        if (!body.starts_with("{") || !body.ends_with("}")) {
+            record_failure();
+            return std::nullopt;
+        }
+    }
     metrics.record_node_poll(true,
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started));
-    return response.substr(separator + 4);
+    return body;
+}
+
+std::optional<NodeStatus> parse_status(const std::string& body) {
+    const auto parsed = json::parse(body);
+    if (!parsed || !parsed->is_object()) return std::nullopt;
+    const auto& object = *parsed->object();
+    const auto number = [&](const char* name) -> std::optional<std::uint64_t> {
+        const auto found = object.find(name);
+        if (found == object.end() || !found->second.is_number()) return std::nullopt;
+        return *found->second.number();
+    };
+    const auto string = [&](const char* name) -> std::optional<std::string> {
+        const auto found = object.find(name);
+        if (found == object.end() || !found->second.is_string()) return std::nullopt;
+        return *found->second.string();
+    };
+    const auto node_id = number("node_id");
+    const auto term = number("term");
+    const auto role = string("role");
+    const auto commit = number("commit_index");
+    const auto applied = number("last_applied");
+    const auto log = number("last_log_index");
+    const auto leader = object.find("leader_id");
+    if (!node_id || !term || !role || !commit || !applied || !log || role->empty() ||
+        leader == object.end() || (!leader->second.is_null() && !leader->second.is_number())) {
+        return std::nullopt;
+    }
+    NodeStatus status{.node_id = static_cast<NodeId>(*node_id), .term = *term,
+                      .role = *role, .commit_index = *commit,
+                      .last_applied = *applied, .last_log_index = *log};
+    if (leader->second.is_number()) status.leader_id = static_cast<NodeId>(*leader->second.number());
+    return status;
+}
+
+std::string status_json(const NodeStatus& status) {
+    std::ostringstream body;
+    body << "{\"node_id\":" << status.node_id
+         << ",\"term\":" << status.term
+         << ",\"role\":\"" << status.role << "\",\"leader_id\":";
+    if (status.leader_id) body << *status.leader_id;
+    else body << "null";
+    body << ",\"commit_index\":" << status.commit_index
+         << ",\"last_applied\":" << status.last_applied
+         << ",\"last_log_index\":" << status.last_log_index << '}';
+    return body.str();
 }
 
 HttpResponse cluster_status(const std::vector<NodeEndpoint>& nodes, DashboardMetrics& metrics) {
     std::ostringstream body;
     body << "{\"leader_id\":";
     std::optional<NodeId> leader_id;
-    std::vector<std::pair<NodeEndpoint, std::optional<std::string>>> statuses;
+    std::optional<std::uint64_t> leader_term;
+    bool leader_confirmed{false};
+    std::optional<NodeId> candidate_leader;
+    std::vector<std::pair<NodeEndpoint, std::optional<NodeStatus>>> statuses;
     for (const auto& node : nodes) {
-        auto status = fetch_status(node, metrics);
-        if (status.has_value() && status->find("\"role\":\"Leader\"") != std::string::npos) {
-            if (!leader_id.has_value()) leader_id = node.id;
+        const auto raw_status = fetch_status(node, metrics);
+        const auto status = raw_status.has_value() ? parse_status(*raw_status) : std::nullopt;
+        if (raw_status.has_value() && !status.has_value()) {
+            statuses.emplace_back(node, std::nullopt);
+            continue;
+        }
+        if (status.has_value() && status->role == "Leader" &&
+            (!leader_term.has_value() || status->term > leader_term.value())) {
+            leader_term = status->term;
+            candidate_leader = status->node_id;
         }
         statuses.emplace_back(node, std::move(status));
+    }
+    leader_id = candidate_leader;
+    bool raft_ready = false;
+    if (leader_id.has_value()) {
+        const auto leader_iterator = std::find_if(statuses.begin(), statuses.end(),
+            [&](const auto& value) { return value.first.id == leader_id.value(); });
+        if (leader_iterator != statuses.end() && leader_iterator->second.has_value()) {
+            leader_confirmed = leader_iterator->second->leader_id == leader_id;
+        }
+        const auto leader_endpoint = std::find_if(nodes.begin(), nodes.end(),
+            [&](const auto& value) { return value.id == leader_id.value(); });
+        if (leader_endpoint != nodes.end()) {
+            raft_ready = fetch_status(*leader_endpoint, metrics, "/ready").has_value();
+        }
     }
     if (leader_id.has_value()) body << leader_id.value();
     else body << "null";
@@ -216,11 +346,19 @@ HttpResponse cluster_status(const std::vector<NodeEndpoint>& nodes, DashboardMet
     for (std::size_t index = 0; index < statuses.size(); ++index) {
         if (index != 0) body << ',';
         const auto& [node, status] = statuses[index];
-        body << "{\"node_id\":" << node.id << ",\"healthy\":"
+         body << "{\"node_id\":" << node.id << ",\"healthy\":"
              << (status.has_value() ? "true" : "false") << ",\"status\":"
-             << (status.has_value() ? status.value() : "null") << '}';
+             << (status.has_value() ? status_json(*status) : "null") << '}';
     }
-    body << "]}";
+    std::size_t healthy_count = 0;
+    for (const auto& status : statuses) if (status.second.has_value()) ++healthy_count;
+    const auto quorum = healthy_count >= (nodes.size() / 2 + 1);
+    body << "],\"healthy_count\":" << healthy_count
+         << ",\"reachable_majority\":" << (quorum ? "true" : "false")
+         << ",\"quorum\":" << (quorum ? "true" : "false")
+         << ",\"leader_confirmed\":" << (leader_confirmed ? "true" : "false")
+          // Readiness is probed only on the selected leader, not on every node.
+          << ",\"ready\":" << (quorum && raft_ready ? "true" : "false") << "}";
     return {.status = 200, .body = body.str()};
 }
 

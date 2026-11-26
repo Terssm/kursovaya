@@ -40,8 +40,10 @@ public:
     std::optional<bool> apply_result(LogIndex index) const;
     std::optional<std::pair<LogIndex, bool>> applied_request_result(const RequestIdentity& identity) const;
     std::optional<LogEntry> request_entry(const RequestIdentity& identity) const;
-    void attach_state_machine(StateMachine& state_machine) noexcept;
-    void save_state() const;
+    bool request_matches(const RequestIdentity& identity, const Command& command) const;
+    bool failed() const noexcept;
+    void attach_state_machine(StateMachine& state_machine);
+    void save_state();
 
     RequestVoteRequest start_election();
     LogEntry append_entry(Command command);
@@ -51,6 +53,8 @@ public:
     std::optional<AppendEntriesRequest> tick_heartbeat(std::chrono::milliseconds elapsed);
     void send_heartbeat(Transport& transport, const AppendEntriesRequest& heartbeat);
     bool confirm_leadership(Transport& transport);
+    bool establish_current_term_barrier(Transport& transport);
+    bool establish_read_barrier(Transport& transport);
     void replicate_log(Transport& transport);
     RequestVoteResponse handle_request_vote(const RequestVoteRequest& request);
     AppendEntriesResponse handle_append_entries(const AppendEntriesRequest& request);
@@ -61,6 +65,10 @@ public:
 
     std::size_t votes_received() const noexcept;
     std::size_t majority() const noexcept;
+    const std::vector<NodeId>& peers() const noexcept;
+    std::optional<AppendEntriesRequest> replication_request(NodeId peer) const;
+    void handle_replication_response(NodeId peer, const AppendEntriesRequest& request,
+                                     const AppendEntriesResponse& response);
     std::chrono::milliseconds election_timeout() const noexcept;
     std::chrono::milliseconds election_elapsed() const noexcept;
     std::chrono::milliseconds heartbeat_elapsed() const noexcept;
@@ -90,12 +98,13 @@ private:
     std::chrono::milliseconds heartbeat_elapsed_{0};
     RaftPersistence* persistence_{nullptr};
     std::mt19937 random_engine_;
+    mutable bool failed_{false};
 
     void reset_election_timer();
     void reset_heartbeat_timer();
     void advance_commit_index();
     void apply_committed_entries();
-    void persist_state() const;
+    void persist_state();
     static std::string request_key(const RequestIdentity& identity);
 };
 
