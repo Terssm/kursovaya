@@ -9,17 +9,21 @@ services:
       - --bind
       - 0.0.0.0:5001
       - --peer
-      - 2=node2:5002
+      - 2=raft-node2:5002
       - --peer
-      - 3=node3:5003
+      - 3=raft-node3:5003
       - --peer
-      - 4=node4:5004
+      - 4=raft-node4:5004
       - --peer
-      - 5=node5:5005
+      - 5=raft-node5:5005
       - --data
       - /var/lib/raft/node-1.snapshot
       - --http-bind
       - 0.0.0.0:6001
+    container_name: ${RAFT_CONTAINER_PREFIX:-raftkv-node}1
+    networks:
+      raft_transport: {aliases: [raft-node1]}
+      management: {aliases: [node1]}
     volumes: [node1-data:/var/lib/raft]
     healthcheck:
       test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6001/health"]
@@ -28,9 +32,15 @@ services:
       retries: 15
 
   node2:
-    extends: node1
-    command: [--id, "2", --bind, 0.0.0.0:5002, --peer, 1=node1:5001, --peer, 3=node3:5003, --peer, 4=node4:5004, --peer, 5=node5:5005, --data, /var/lib/raft/node-2.snapshot, --http-bind, 0.0.0.0:6002]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: [--id, "2", --bind, 0.0.0.0:5002, --peer, 1=raft-node1:5001, --peer, 3=raft-node3:5003, --peer, 4=raft-node4:5004, --peer, 5=raft-node5:5005, --data, /var/lib/raft/node-2.snapshot, --http-bind, 0.0.0.0:6002]
     volumes: [node2-data:/var/lib/raft]
+    container_name: ${RAFT_CONTAINER_PREFIX:-raftkv-node}2
+    networks:
+      raft_transport: {aliases: [raft-node2]}
+      management: {aliases: [node2]}
     healthcheck:
       test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6002/health"]
       interval: 2s
@@ -38,9 +48,15 @@ services:
       retries: 15
 
   node3:
-    extends: node1
-    command: [--id, "3", --bind, 0.0.0.0:5003, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 4=node4:5004, --peer, 5=node5:5005, --data, /var/lib/raft/node-3.snapshot, --http-bind, 0.0.0.0:6003]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: [--id, "3", --bind, 0.0.0.0:5003, --peer, 1=raft-node1:5001, --peer, 2=raft-node2:5002, --peer, 4=raft-node4:5004, --peer, 5=raft-node5:5005, --data, /var/lib/raft/node-3.snapshot, --http-bind, 0.0.0.0:6003]
     volumes: [node3-data:/var/lib/raft]
+    container_name: ${RAFT_CONTAINER_PREFIX:-raftkv-node}3
+    networks:
+      raft_transport: {aliases: [raft-node3]}
+      management: {aliases: [node3]}
     healthcheck:
       test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6003/health"]
       interval: 2s
@@ -48,9 +64,15 @@ services:
       retries: 15
 
   node4:
-    extends: node1
-    command: [--id, "4", --bind, 0.0.0.0:5004, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 3=node3:5003, --peer, 5=node5:5005, --data, /var/lib/raft/node-4.snapshot, --http-bind, 0.0.0.0:6004]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: [--id, "4", --bind, 0.0.0.0:5004, --peer, 1=raft-node1:5001, --peer, 2=raft-node2:5002, --peer, 3=raft-node3:5003, --peer, 5=raft-node5:5005, --data, /var/lib/raft/node-4.snapshot, --http-bind, 0.0.0.0:6004]
     volumes: [node4-data:/var/lib/raft]
+    container_name: ${RAFT_CONTAINER_PREFIX:-raftkv-node}4
+    networks:
+      raft_transport: {aliases: [raft-node4]}
+      management: {aliases: [node4]}
     healthcheck:
       test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6004/health"]
       interval: 2s
@@ -58,9 +80,15 @@ services:
       retries: 15
 
   node5:
-    extends: node1
-    command: [--id, "5", --bind, 0.0.0.0:5005, --peer, 1=node1:5001, --peer, 2=node2:5002, --peer, 3=node3:5003, --peer, 4=node4:5004, --data, /var/lib/raft/node-5.snapshot, --http-bind, 0.0.0.0:6005]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: [--id, "5", --bind, 0.0.0.0:5005, --peer, 1=raft-node1:5001, --peer, 2=raft-node2:5002, --peer, 3=raft-node3:5003, --peer, 4=raft-node4:5004, --data, /var/lib/raft/node-5.snapshot, --http-bind, 0.0.0.0:6005]
     volumes: [node5-data:/var/lib/raft]
+    container_name: ${RAFT_CONTAINER_PREFIX:-raftkv-node}5
+    networks:
+      raft_transport: {aliases: [raft-node5]}
+      management: {aliases: [node5]}
     healthcheck:
       test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:6005/health"]
       interval: 2s
@@ -72,8 +100,41 @@ services:
       context: .
       dockerfile: Dockerfile
     entrypoint: [/usr/local/bin/dashboard_backend]
-    command: [--bind, 0.0.0.0:5900, --node, 1=node1:6001, --node, 2=node2:6002, --node, 3=node3:6003, --node, 4=node4:6004, --node, 5=node5:6005]
-    ports: ["5900:5900"]
+    command:
+      - --bind
+      - 0.0.0.0:5900
+      - --node
+      - 1=node1:6001
+      - --node
+      - 2=node2:6002
+      - --node
+      - 3=node3:6003
+      - --node
+      - 4=node4:6004
+      - --node
+      - 5=node5:6005
+      - --container
+      - "1=${RAFT_CONTAINER_PREFIX:-raftkv-node}1"
+      - --container
+      - "2=${RAFT_CONTAINER_PREFIX:-raftkv-node}2"
+      - --container
+      - "3=${RAFT_CONTAINER_PREFIX:-raftkv-node}3"
+      - --container
+      - "4=${RAFT_CONTAINER_PREFIX:-raftkv-node}4"
+      - --container
+      - "5=${RAFT_CONTAINER_PREFIX:-raftkv-node}5"
+      - --docker-socket
+      - /var/run/docker.sock
+      - --raft-network
+      - "${RAFT_NETWORK_NAME:-raft_transport}"
+      - --state-path
+      - /var/lib/dashboard/scenario-state
+    ports: ["${DASHBOARD_BACKEND_PORT:-5900}:5900"]
+    user: root
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - dashboard-state:/var/lib/dashboard
+    networks: [management]
     depends_on:
       node1: {condition: service_healthy}
       node2: {condition: service_healthy}
@@ -83,9 +144,10 @@ services:
 
   dashboard:
     build: ./dashboard
-    ports: ["8080:80"]
+    ports: ["${DASHBOARD_PORT:-8080}:80"]
     depends_on:
       dashboard_backend: {condition: service_started}
+    networks: [management]
 
 volumes:
   node1-data:
@@ -93,3 +155,10 @@ volumes:
   node3-data:
   node4-data:
   node5-data:
+  dashboard-state:
+
+networks:
+  raft_transport:
+    name: ${RAFT_NETWORK_NAME:-raft_transport}
+  management:
+    name: ${MANAGEMENT_NETWORK_NAME:-raftkv_management}

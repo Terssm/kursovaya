@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <future>
+#include <tuple>
 #include <algorithm>
 #include <unordered_set>
 #include <vector>
@@ -358,8 +360,12 @@ int main(int argc, char* argv[]) {
 
         std::mutex node_mutex;
         std::atomic<raftkv::Term> advertised_term{node.current_term()};
+        // Keep a failed peer RPC shorter than the 150 ms election timeout.
+        // The scheduler sends peers in parallel, so this bounds one Raft round
+        // without allowing a dead node to starve the next heartbeat.
         raftkv::TcpTransport transport(configuration.id, configuration.endpoint,
-                                       configuration.peer_endpoints);
+                                       configuration.peer_endpoints,
+                                       std::chrono::milliseconds{75});
         if (const char* delay_value = std::getenv("RAFTKV_PEER_DELAY_MS"); delay_value != nullptr) {
             std::size_t parsed = 0;
             const auto delay = std::stoll(delay_value, &parsed);
@@ -510,6 +516,7 @@ int main(int argc, char* argv[]) {
         auto last_commit_index = node.commit_index();
         auto last_applied_index = node.last_applied();
         auto last_tick = std::chrono::steady_clock::now();
+        auto last_election_generation = node.election_timer_generation();
         std::cout << "state id=" << configuration.id << " role=" << role_name(last_role)
                   << " term=" << last_term << " log=" << node.last_log_index()
                   << " commit=" << node.commit_index() << " applied=" << node.last_applied()
@@ -539,24 +546,43 @@ int main(int argc, char* argv[]) {
                     ++demo_put_index;
                     demo_put_elapsed = std::chrono::milliseconds::zero();
                 }
-                election = node.tick(elapsed);
+                // Do not charge time before an incoming heartbeat or vote reset
+                // the timer while this scheduler was waiting outside the mutex.
+                const auto generation = node.election_timer_generation();
+                election = node.tick(generation == last_election_generation ? elapsed : std::chrono::milliseconds::zero());
+                last_election_generation = node.election_timer_generation();
                 heartbeat = node.tick_heartbeat(elapsed);
             }
 
             if (election.has_value()) {
+                std::vector<std::future<std::pair<raftkv::NodeId, raftkv::RequestVoteResponse>>> requests;
+                requests.reserve(configuration.peer_endpoints.size());
                 for (const auto peer : configuration.peer_endpoints) {
+                    requests.push_back(std::async(std::launch::async, [&transport, peer, request = *election] {
+                        return std::pair{peer.first, transport.send_request_vote(peer.first, request)};
+                    }));
+                }
+                for (auto& request : requests) {
                     try {
-                        const auto response = transport.send_request_vote(peer.first, *election);
+                        const auto [peer, response] = request.get();
                         std::lock_guard lock(node_mutex);
-                        node.handle_request_vote_response(peer.first, response);
+                        node.handle_request_vote_response(peer, response);
                     } catch (const raftkv::TransportError&) {
                     }
                 }
             }
             if (heartbeat.has_value()) {
+                std::vector<std::future<std::pair<raftkv::NodeId, raftkv::AppendEntriesResponse>>> requests;
+                requests.reserve(configuration.peer_endpoints.size());
                 for (const auto peer : configuration.peer_endpoints) {
+                    requests.push_back(std::async(std::launch::async, [&transport, peer, request = *heartbeat] {
+                        return std::pair{peer.first, transport.send_append_entries(peer.first, request)};
+                    }));
+                }
+                for (auto& request : requests) {
                     try {
-                        const auto response = transport.send_append_entries(peer.first, *heartbeat);
+                        const auto [peer, response] = request.get();
+                        static_cast<void>(peer);
                         std::lock_guard lock(node_mutex);
                         if (response.term > node.current_term()) node.observe_higher_term(response.term);
                     } catch (const raftkv::TransportError&) {
@@ -572,9 +598,16 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
+            std::vector<std::future<std::tuple<raftkv::NodeId, raftkv::AppendEntriesRequest, raftkv::AppendEntriesResponse>>> replications;
+            replications.reserve(replication.size());
             for (const auto& [peer, request] : replication) {
+                replications.push_back(std::async(std::launch::async, [&transport, peer, request] {
+                    return std::tuple{peer, request, transport.send_append_entries(peer, request)};
+                }));
+            }
+            for (auto& replication_request : replications) {
                 try {
-                    const auto response = transport.send_append_entries(peer, request);
+                    auto [peer, request, response] = replication_request.get();
                     std::lock_guard lock(node_mutex);
                     node.handle_replication_response(peer, request, response);
                 } catch (const raftkv::TransportError&) {

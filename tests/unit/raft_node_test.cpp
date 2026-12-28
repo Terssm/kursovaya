@@ -602,6 +602,21 @@ TEST(RaftNode, GrantedVoteResetsElectionTimer) {
     EXPECT_EQ(node.election_elapsed(), 0ms);
 }
 
+TEST(RaftNode, ElectionTimerGenerationTracksValidResets) {
+    RaftNode follower(2, {1, 3});
+    const auto before = follower.election_timer_generation();
+    const auto response = follower.handle_append_entries({
+        .term = 1, .leader_id = 1, .prev_log_index = 0,
+        .prev_log_term = 0, .entries = {}, .leader_commit = 0});
+    EXPECT_TRUE(response.success);
+    EXPECT_GT(follower.election_timer_generation(), before);
+    const auto after = follower.election_timer_generation();
+    follower.handle_append_entries({
+        .term = 0, .leader_id = 1, .prev_log_index = 0,
+        .prev_log_term = 0, .entries = {}, .leader_commit = 0});
+    EXPECT_EQ(follower.election_timer_generation(), after);
+}
+
 TEST(RaftNode, LeaderSendsHeartbeatAfterHeartbeatInterval) {
     using namespace std::chrono_literals;
     RaftNode node(1, {2, 3}, 100ms, 100ms, 50ms);

@@ -1,6 +1,7 @@
 #include "network/http_server.hpp"
 #include "network/transport.hpp"
 #include "serialization/json.hpp"
+#include "dashboard/scenario_lab.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -72,7 +73,10 @@ TcpEndpoint parse_endpoint(const std::string& value) {
     return {.host = value.substr(0, separator), .port = parse_port(value.substr(separator + 1))};
 }
 
-std::vector<NodeEndpoint> parse_arguments(int argc, char* argv[], TcpEndpoint& bind) {
+std::vector<NodeEndpoint> parse_arguments(int argc, char* argv[], TcpEndpoint& bind,
+                                         std::map<NodeId, std::string>& containers,
+                                         std::string& docker_socket, std::string& raft_network,
+                                         std::string& state_path) {
     std::vector<NodeEndpoint> nodes;
     bool has_bind = false;
     for (int index = 1; index < argc; ++index) {
@@ -90,6 +94,16 @@ std::vector<NodeEndpoint> parse_arguments(int argc, char* argv[], TcpEndpoint& b
             const auto separator = value.find('=');
             if (separator == std::string::npos || separator == 0) usage_error("invalid node");
             nodes.push_back({parse_id(value.substr(0, separator)), parse_endpoint(value.substr(separator + 1))});
+        } else if (option == "--container") {
+            const auto separator = value.find('=');
+            if (separator == std::string::npos || separator == 0) usage_error("invalid container");
+            containers.emplace(parse_id(value.substr(0, separator)), value.substr(separator + 1));
+        } else if (option == "--docker-socket") {
+            docker_socket = value;
+        } else if (option == "--raft-network") {
+            raft_network = value;
+        } else if (option == "--state-path") {
+            state_path = value;
         } else {
             usage_error("unknown option: " + option);
         }
@@ -358,7 +372,10 @@ HttpResponse cluster_status(const std::vector<NodeEndpoint>& nodes, DashboardMet
          << ",\"quorum\":" << (quorum ? "true" : "false")
          << ",\"leader_confirmed\":" << (leader_confirmed ? "true" : "false")
           // Readiness is probed only on the selected leader, not on every node.
-          << ",\"ready\":" << (quorum && raft_ready ? "true" : "false") << "}";
+          << ",\"ready\":" << (quorum && raft_ready ? "true" : "false")
+          << ",\"observed_at_ms\":"
+          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::system_clock::now().time_since_epoch()).count() << "}";
     return {.status = 200, .body = body.str()};
 }
 
@@ -397,8 +414,21 @@ void stream_events(int fd, const HttpRequest&, const std::atomic<bool>& running,
 int main(int argc, char* argv[]) {
     try {
         TcpEndpoint bind;
-        const auto nodes = parse_arguments(argc, argv, bind);
-        DashboardMetrics metrics;
+         std::map<NodeId, std::string> containers;
+         std::string docker_socket;
+         std::string raft_network{"raft_transport"};
+         std::string state_path{"/tmp/raftkv-scenario-state"};
+         const auto nodes = parse_arguments(argc, argv, bind, containers, docker_socket, raft_network, state_path);
+         DashboardMetrics metrics;
+         std::vector<NodeId> node_ids;
+         for (const auto& node : nodes) node_ids.push_back(node.id);
+         std::unique_ptr<dashboard::ScenarioLab> scenarios;
+          std::map<NodeId, TcpEndpoint> scenario_endpoints;
+          for (const auto& node : nodes) scenario_endpoints.emplace(node.id, node.endpoint);
+          scenarios = std::make_unique<dashboard::ScenarioLab>(node_ids, scenario_endpoints,
+             [&nodes, &metrics] { return cluster_status(nodes, metrics).body; },
+             dashboard::DockerControl(docker_socket, raft_network, containers),
+              state_path);
         std::signal(SIGINT, request_stop);
         std::signal(SIGTERM, request_stop);
         HttpServer server(bind.host, bind.port, [&](const HttpRequest& request) {
@@ -410,6 +440,25 @@ int main(int argc, char* argv[]) {
                 response = cluster_status(nodes, metrics);
             } else if (request.method == "GET" && request.target == "/api/metrics") {
                 response = {.status = 200, .body = metrics.json()};
+            } else if (request.method == "GET" && request.target == "/api/scenarios") {
+                response = {.status = 200, .body = scenarios->catalog()};
+            } else if (request.method == "GET" && request.target == "/api/scenarios/status") {
+                response = {.status = 200, .body = scenarios->status()};
+            } else if (request.method == "GET" && request.target == "/api/scenarios/events") {
+                response = {.status = 200, .body = scenarios->events()};
+            } else if (request.method == "POST" && request.target == "/api/scenarios/restore") {
+                const auto body = scenarios->restore();
+                response = {.status = body.find("\"accepted\":true") != std::string::npos ? 202 : 409, .body = body};
+            } else if (request.method == "POST" && request.target == "/api/scenarios/operations") {
+                const auto body = scenarios->execute_operation(request.body);
+                response = {.status = body.find("\"accepted\":true") != std::string::npos ? 200 : 400, .body = body};
+            } else if (request.method == "POST" && request.target.ends_with("/start")) {
+                const std::string prefix = "/api/scenarios/";
+                if (request.target.rfind(prefix, 0) == 0) {
+                    const auto scenario = request.target.substr(prefix.size(), request.target.size() - prefix.size() - 6);
+                    const auto accepted = scenarios->start(scenario, request.body);
+                    response = {.status = accepted.find("\"accepted\":true") != std::string::npos ? 202 : 409, .body = accepted};
+                } else response = {.status = 404, .body = "{\"error\":\"not_found\"}"};
             } else {
                 response = {.status = 404, .body = "{\"error\":\"not_found\"}"};
             }

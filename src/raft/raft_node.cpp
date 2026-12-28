@@ -590,11 +590,16 @@ std::chrono::milliseconds RaftNode::election_elapsed() const noexcept {
     return election_elapsed_;
 }
 
+std::uint64_t RaftNode::election_timer_generation() const noexcept {
+    return election_timer_generation_;
+}
+
 std::chrono::milliseconds RaftNode::heartbeat_elapsed() const noexcept {
     return heartbeat_elapsed_;
 }
 
 void RaftNode::reset_election_timer() {
+    ++election_timer_generation_;
     std::uniform_int_distribution<std::int64_t> distribution(
         election_timeout_min_.count(), election_timeout_max_.count());
     election_timeout_ = std::chrono::milliseconds{distribution(random_engine_)};

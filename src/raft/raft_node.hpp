@@ -71,6 +71,7 @@ public:
                                      const AppendEntriesResponse& response);
     std::chrono::milliseconds election_timeout() const noexcept;
     std::chrono::milliseconds election_elapsed() const noexcept;
+    std::uint64_t election_timer_generation() const noexcept;
     std::chrono::milliseconds heartbeat_elapsed() const noexcept;
 
 private:
@@ -94,6 +95,7 @@ private:
     std::chrono::milliseconds election_timeout_max_;
     std::chrono::milliseconds election_timeout_{0};
     std::chrono::milliseconds election_elapsed_{0};
+    std::uint64_t election_timer_generation_{0};
     std::chrono::milliseconds heartbeat_interval_;
     std::chrono::milliseconds heartbeat_elapsed_{0};
     RaftPersistence* persistence_{nullptr};

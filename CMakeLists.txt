@@ -41,8 +41,17 @@ target_compile_options(raft_node PRIVATE -Wall -Wextra -Wpedantic
     -Wno-missing-field-initializers -Wno-misleading-indentation
     -Wno-range-loop-construct)
 
+add_executable(raftkv_client
+    src/client/main.cpp
+)
+target_link_libraries(raftkv_client PRIVATE raft_core)
+target_compile_options(raftkv_client PRIVATE -Wall -Wextra -Wpedantic
+    -Wno-missing-field-initializers -Wno-misleading-indentation
+    -Wno-range-loop-construct)
+
 add_executable(dashboard_backend
     src/dashboard/main.cpp
+    src/dashboard/scenario_lab.cpp
 )
 target_link_libraries(dashboard_backend PRIVATE raft_core)
 target_compile_options(dashboard_backend PRIVATE -Wall -Wextra -Wpedantic
